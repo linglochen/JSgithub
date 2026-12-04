@@ -1,0 +1,1974 @@
+// JSgithub · GitHub 加速器 · 现代化 Slint 1.19 单文件 UI（岚乔 UI 标准 v1.8 & zhufang-slint v1.0）
+// 严格遵循规则 16（界面自解释、零多余说明书）：去除冗余辅助文案，靠视觉层级与现代交互控件直观引导
+// 表格 5 列（IP / 域名 / 延迟 / 下载速度 / 状态）全绝对定位 + 右侧主区宽度实时同步（零留白、零重叠）
+
+import { ListView } from "std-widgets.slint";
+
+// ===== 数据结构定义 =====
+export struct CandRow {
+    ip: string,
+    domain: string,
+    latency: string,
+    speed: string,
+    speed-kind: int,    // 0=未测 1=高速(绿) 2=中低速(橙) 3=失败(红)
+    status: string,
+    status-kind: int,   // 0=未测 1=可用 2=不可用
+    is-active: bool,    // 当前正在系统 hosts 生效
+}
+
+export struct MirrorRow {
+    prefix: string,
+    status: string,
+    ok: bool,
+}
+
+// ===== 纯函数工具 =====
+export global Util {
+    pure public function mod(a: int, b: int) -> int {
+        return a - (a / b) * b;
+    }
+}
+
+// ===== 岚乔 Theme 三元令牌（唯一开关 dark，一拨全切） =====
+export global Theme {
+    in property <bool> dark: false;
+    out property <color> bg:          dark ? #141820 : #F4F6FA;
+    out property <color> panel:       dark ? #1A1F29 : #EBEEF4;
+    out property <color> card:        dark ? #1F2633 : #FFFFFF;
+    out property <color> stroke:      dark ? #2B3344 : #DDE3ED;
+    out property <color> text:        dark ? #E2E8F0 : #1B2230;
+    out property <color> dim:         dark ? #8B98AB : #5E6A7A;
+    out property <color> sel:         dark ? #293D5E : #D4E3FC;
+    out property <color> hover:       dark ? #242C3B : #EEF3FC;
+    out property <color> stripe:      dark ? #181D27 : #F9FBFE;
+    out property <color> ok:          dark ? #4FD178 : #188B44;
+    out property <color> ok-soft:     dark ? #1A3326 : #E6F6EC;
+    out property <color> warn:        dark ? #F0A340 : #D97706;
+    out property <color> warn-soft:   dark ? #362A18 : #FEF3E2;
+    out property <color> bad:         dark ? #EB6E6E : #C93838;
+    out property <color> bad-soft:    dark ? #381F23 : #FDECEC;
+    out property <color> accent:      dark ? #4C8DFF : #2F6FEB;
+    out property <color> accent-hov:  dark ? #6C9FFF : #1C5FD6;
+    out property <color> accent-soft: dark ? #203150 : #E7EFFD;
+}
+
+// ===== 原子组件 =====
+component HRule inherits Rectangle {
+    height: 1px;
+    background: Theme.stroke;
+}
+
+component BoltIcon inherits Rectangle {
+    in property <color> icon-color: #FFD54F;
+    in property <float> icon-opacity: 1.0;
+    in property <length> icon-size: 16px;
+    width: icon-size;
+    height: icon-size;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+        fill: root.icon-color;
+        opacity: root.icon-opacity;
+        animate opacity { duration: 170ms; easing: ease-in-out; }
+        animate fill { duration: 170ms; easing: ease-in-out; }
+
+        MoveTo { x: 10.2; y: 1.0; }
+        LineTo { x: 2.8; y: 10.2; }
+        LineTo { x: 8.3; y: 10.2; }
+        LineTo { x: 7.0; y: 17.0; }
+        LineTo { x: 15.2; y: 7.5; }
+        LineTo { x: 9.6; y: 7.5; }
+        Close {}
+    }
+}
+
+// 彩色主题图标（0=自动:金日+蓝月 1=浅色:暖橙太阳 2=深色:金黄弯月+星点）
+component ThemeGlyph inherits Rectangle {
+    in property <int> mode: 0;
+    width: 16px;
+    height: 16px;
+
+    // 0 = 自动模式：左太阳（暖金）+ 右弯月（靛蓝），直观表达日夜自动跟随
+    if mode == 0 : Rectangle {
+        width: 100%; height: 100%;
+        Path {
+            width: 100%; height: 100%;
+            viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+            fill: #F59E0B;
+            MoveTo { x: 8.6; y: 3.4; }
+            ArcTo { radius-x: 4.4; radius-y: 4.4; x: 8.6; y: 12.2; }
+            Close {}
+        }
+        Path {
+            width: 100%; height: 100%;
+            viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+            stroke: #F59E0B; stroke-width: 1.5px;
+            MoveTo { x: 6.8; y: 1.4; } LineTo { x: 6.8; y: 2.7; }
+            MoveTo { x: 2.2; y: 4.2; } LineTo { x: 3.3; y: 5.0; }
+            MoveTo { x: 1.2; y: 7.8; } LineTo { x: 2.6; y: 7.8; }
+            MoveTo { x: 2.4; y: 11.4; } LineTo { x: 3.5; y: 10.6; }
+            MoveTo { x: 6.8; y: 13.0; } LineTo { x: 6.8; y: 14.4; }
+        }
+        Path {
+            width: 100%; height: 100%;
+            viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+            fill: #5B7CFA;
+            MoveTo { x: 11.4; y: 4.6; }
+            ArcTo { radius-x: 5.0; radius-y: 5.0; x: 11.4; y: 15.0; sweep: true; }
+            ArcTo { radius-x: 3.7; radius-y: 4.4; x: 11.4; y: 4.6; sweep: false; }
+            Close {}
+        }
+    }
+
+    // 1 = 浅色模式：明媚金橙太阳
+    if mode == 1 : Rectangle {
+        width: 100%; height: 100%;
+        Rectangle {
+            x: 4.5px; y: 4.5px; width: 7px; height: 7px;
+            border-radius: 3.5px; background: #F59E0B;
+        }
+        Path {
+            width: 100%; height: 100%;
+            viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+            stroke: #F59E0B; stroke-width: 1.7px;
+            MoveTo { x: 9.0; y: 1.4; } LineTo { x: 9.0; y: 3.4; }
+            MoveTo { x: 9.0; y: 14.6; } LineTo { x: 9.0; y: 16.6; }
+            MoveTo { x: 1.4; y: 9.0; } LineTo { x: 3.4; y: 9.0; }
+            MoveTo { x: 14.6; y: 9.0; } LineTo { x: 16.6; y: 9.0; }
+            MoveTo { x: 3.6; y: 3.6; } LineTo { x: 5.0; y: 5.0; }
+            MoveTo { x: 13.0; y: 13.0; } LineTo { x: 14.4; y: 14.4; }
+            MoveTo { x: 14.4; y: 3.6; } LineTo { x: 13.0; y: 5.0; }
+            MoveTo { x: 5.0; y: 13.0; } LineTo { x: 3.6; y: 14.4; }
+        }
+    }
+
+    // 2 = 深色模式：柔和星月弯月
+    if mode == 2 : Rectangle {
+        width: 100%; height: 100%;
+        Path {
+            width: 100%; height: 100%;
+            viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+            fill: #FBBF24;
+            MoveTo { x: 11.2; y: 2.2; }
+            ArcTo { radius-x: 6.6; radius-y: 6.6; x: 14.8; y: 12.8; sweep: false; large-arc: true; }
+            ArcTo { radius-x: 5.2; radius-y: 5.2; x: 11.2; y: 2.2; sweep: true; }
+            Close {}
+        }
+        Rectangle { x: 11.5px; y: 3.5px; width: 2.2px; height: 2.2px; border-radius: 1.1px; background: #93C5FD; }
+        Rectangle { x: 13.2px; y: 6.8px; width: 1.8px; height: 1.8px; border-radius: 0.9px; background: #FDE68A; }
+    }
+}
+
+component NavGlyph inherits Rectangle {
+    in property <int> kind: 0;
+    in property <color> stroke-col: Theme.dim;
+    width: 16px;
+    height: 16px;
+
+    if kind == 0 : Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+        fill: root.stroke-col;
+        MoveTo { x: 10.2; y: 1.2; }
+        LineTo { x: 3.0; y: 10.0; }
+        LineTo { x: 8.4; y: 10.0; }
+        LineTo { x: 7.2; y: 16.8; }
+        LineTo { x: 15.0; y: 7.6; }
+        LineTo { x: 9.5; y: 7.6; }
+        Close {}
+    }
+    if kind == 1 : Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+        stroke: root.stroke-col; stroke-width: 1.8px;
+        MoveTo { x: 2.5; y: 4.5; } LineTo { x: 15.5; y: 4.5; }
+        MoveTo { x: 2.5; y: 9.0; } LineTo { x: 15.5; y: 9.0; }
+        MoveTo { x: 2.5; y: 13.5; } LineTo { x: 15.5; y: 13.5; }
+    }
+    if kind == 2 : Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+        stroke: root.stroke-col; stroke-width: 1.8px;
+        MoveTo { x: 9.0; y: 2.5; } LineTo { x: 9.0; y: 11.8; }
+        MoveTo { x: 5.2; y: 8.4; } LineTo { x: 9.0; y: 12.2; } LineTo { x: 12.8; y: 8.4; }
+        MoveTo { x: 3.0; y: 15.0; } LineTo { x: 15.0; y: 15.0; }
+    }
+    if kind == 3 : Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+        stroke: root.stroke-col; stroke-width: 1.7px;
+        MoveTo { x: 2.5; y: 3.0; } LineTo { x: 15.5; y: 3.0; } LineTo { x: 15.5; y: 15.0; } LineTo { x: 2.5; y: 15.0; } Close {}
+        MoveTo { x: 5.2; y: 7.0; } LineTo { x: 7.6; y: 9.2; } LineTo { x: 5.2; y: 11.4; }
+        MoveTo { x: 9.2; y: 11.4; } LineTo { x: 12.8; y: 11.4; }
+    }
+    if kind == 4 : Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+        stroke: root.stroke-col; stroke-width: 1.7px;
+        MoveTo { x: 9.0; y: 2.0; } LineTo { x: 9.0; y: 4.5; }
+        MoveTo { x: 9.0; y: 13.5; } LineTo { x: 9.0; y: 16.0; }
+        MoveTo { x: 2.0; y: 9.0; } LineTo { x: 4.5; y: 9.0; }
+        MoveTo { x: 13.5; y: 9.0; } LineTo { x: 16.0; y: 9.0; }
+        MoveTo { x: 4.2; y: 4.2; } LineTo { x: 6.0; y: 6.0; }
+        MoveTo { x: 12.0; y: 12.0; } LineTo { x: 13.8; y: 13.8; }
+        MoveTo { x: 13.8; y: 4.2; } LineTo { x: 12.0; y: 6.0; }
+        MoveTo { x: 6.0; y: 12.0; } LineTo { x: 4.2; y: 13.8; }
+        MoveTo { x: 11.8; y: 9.0; }
+        ArcTo { radius-x: 2.8; radius-y: 2.8; x: 6.2; y: 9.0; }
+        ArcTo { radius-x: 2.8; radius-y: 2.8; x: 11.8; y: 9.0; }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <int> glyph: 0;
+    in property <bool> selected: false;
+    in property <string> badge: "";
+    callback clicked();
+
+    height: 38px;
+    border-radius: 6px;
+    background: selected ? Theme.accent-soft : (ta.has-hover ? Theme.hover : transparent);
+
+    if selected : Rectangle {
+        x: 0px; y: 8px; width: 3px; height: parent.height - 16px;
+        border-radius: 1.5px; background: Theme.accent;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 10px; spacing: 10px;
+        alignment: space-between;
+
+        HorizontalLayout {
+            spacing: 10px; alignment: start;
+            Rectangle {
+                width: 16px; height: root.height;
+                NavGlyph { y: (parent.height - self.height) / 2; kind: root.glyph; stroke-col: root.selected ? Theme.accent : Theme.dim; }
+            }
+            Text {
+                text: root.label; font-size: 13px;
+                font-weight: root.selected ? 700 : 500;
+                color: root.selected ? Theme.accent : Theme.text;
+                vertical-alignment: center;
+            }
+        }
+
+        if !root.badge.is-empty : Rectangle {
+            height: 18px; y: (root.height - self.height) / 2;
+            width: max(22px, btxt.preferred-width + 10px);
+            border-radius: 9px;
+            background: root.selected ? Theme.accent : Theme.card;
+            border-width: root.selected ? 0px : 1px;
+            border-color: Theme.stroke;
+
+            btxt := Text {
+                width: 100%; height: 100%; text: root.badge;
+                font-size: 10.5px; font-weight: 700;
+                color: root.selected ? #FFFFFF : Theme.dim;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component LqButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    in property <length> btn-height: 32px;
+    in property <length> min-w: 68px;
+    callback clicked();
+
+    height: btn-height;
+    width: max(min-w, lbl.preferred-width + (active ? 34px : 24px));
+    border-radius: 6px;
+    border-width: primary ? 0px : 1px;
+    border-color: !enabled ? Theme.stroke
+                : danger ? (ta.has-hover ? Theme.bad : Theme.stroke)
+                : active ? Theme.ok
+                : (ta.has-hover ? Theme.accent : Theme.stroke);
+    background: !enabled ? Theme.panel
+              : primary ? (ta.has-hover && !ta.pressed ? Theme.accent-hov : Theme.accent)
+              : danger ? (ta.has-hover && !ta.pressed ? Theme.bad : Theme.card)
+              : active ? (ta.has-hover && !ta.pressed ? Theme.ok-soft : Theme.card)
+              : (ta.has-hover && !ta.pressed ? Theme.hover : Theme.card);
+    opacity: enabled ? 1.0 : 0.52;
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+
+        if root.active : Rectangle {
+            width: 7px; height: 7px;
+            y: (root.height - self.height) / 2;
+            border-radius: 3.5px; background: Theme.ok;
+        }
+
+        lbl := Text {
+            height: root.height; text: root.text;
+            font-size: 12.5px; font-weight: primary || active ? 600 : 500;
+            color: primary ? #FFFFFF
+                 : (danger && ta.has-hover && enabled ? #FFFFFF
+                 : (danger ? Theme.bad
+                 : (active ? Theme.ok : Theme.text)));
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+}
+
+// 现代分段选择器项（用于日志等级 DEBUG / INFO / ERROR 切换）
+component SegItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    in property <int> tone: 0; // 0=accent 1=bad
+    callback clicked();
+
+    height: 24px;
+    width: max(52px, stxt.preferred-width + 18px);
+    border-radius: 5px;
+    background: selected ? (tone == 1 ? Theme.bad : Theme.accent) : (sta.has-hover ? Theme.hover : transparent);
+
+    sta := TouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.clicked(); }
+    }
+
+    stxt := Text {
+        width: 100%; height: 100%;
+        text: root.label;
+        font-size: 11.5px;
+        font-weight: selected ? 700 : 600;
+        color: selected ? #FFFFFF : (tone == 1 ? Theme.bad : Theme.dim);
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component LqSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    background: checked ? Theme.accent : Theme.stroke;
+    opacity: enabled ? 1.0 : 0.5;
+    animate background { duration: 150ms; easing: ease-in-out; }
+
+    Rectangle {
+        x: root.checked ? 20px : 2px;
+        y: 2px; width: 18px; height: 18px;
+        border-radius: 9px; background: #FFFFFF;
+        animate x { duration: 150ms; easing: ease-in-out; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+component StatusPill inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 0; // 0=灰 1=绿 2=蓝 3=橙 4=红
+    height: 24px;
+    width: max(54px, ptxt.preferred-width + 18px);
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: tone == 1 ? Theme.ok : tone == 2 ? Theme.accent : tone == 3 ? Theme.warn : tone == 4 ? Theme.bad : Theme.stroke;
+    background: tone == 1 ? Theme.ok-soft : tone == 2 ? Theme.accent-soft : tone == 3 ? Theme.warn-soft : tone == 4 ? Theme.bad-soft : Theme.panel;
+
+    ptxt := Text {
+        width: 100%; height: 100%; text: root.text;
+        font-size: 11.5px; font-weight: 700;
+        color: tone == 1 ? Theme.ok : tone == 2 ? Theme.accent : tone == 3 ? Theme.warn : tone == 4 ? Theme.bad : Theme.dim;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+}
+
+component LqTextField inherits Rectangle {
+    in property <string> placeholder;
+    in-out property <string> text;
+    in property <bool> read-only: false;
+    callback accepted();
+
+    height: 32px;
+    background: read-only ? Theme.panel : Theme.card;
+    border-width: 1px;
+    border-color: tf.has-focus ? Theme.accent : Theme.stroke;
+    border-radius: 6px;
+
+    tf := TextInput {
+        x: 10px; width: parent.width - 20px; height: 100%;
+        single-line: true; read-only: root.read-only;
+        vertical-alignment: center; font-size: 12.5px; color: Theme.text;
+        selection-background-color: Theme.accent; selection-foreground-color: #FFFFFF;
+        text <=> root.text;
+        accepted => { root.accepted(); }
+    }
+
+    Text {
+        x: 10px; width: parent.width - 20px; height: 100%;
+        visible: tf.text.is-empty; text: root.placeholder;
+        font-size: 12.5px; color: Theme.dim;
+        vertical-alignment: center; overflow: elide;
+    }
+}
+
+component SearchBox inherits Rectangle {
+    in property <string> placeholder: "搜索 IP、域名或速度…";
+    in-out property <string> text;
+    callback edited(string);
+
+    height: 32px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: inp.has-focus ? Theme.accent : Theme.stroke;
+    border-radius: 6px;
+
+    Path {
+        x: 10px; y: (parent.height - 14px) / 2;
+        width: 14px; height: 14px;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 16; viewbox-height: 16;
+        stroke: Theme.dim; stroke-width: 1.8px;
+        MoveTo { x: 11.2; y: 6.6; }
+        ArcTo { radius-x: 4.6; radius-y: 4.6; x: 2.0; y: 6.6; }
+        ArcTo { radius-x: 4.6; radius-y: 4.6; x: 11.2; y: 6.6; }
+        MoveTo { x: 10.2; y: 10.2; }
+        LineTo { x: 14.2; y: 14.2; }
+    }
+
+    inp := TextInput {
+        x: 32px; width: parent.width - 42px; height: 100%;
+        single-line: true; vertical-alignment: center;
+        font-size: 12.5px; color: Theme.text;
+        selection-background-color: Theme.accent; selection-foreground-color: #FFFFFF;
+        text <=> root.text;
+        edited => { root.edited(self.text); }
+    }
+
+    Text {
+        x: 34px; width: parent.width - 44px; height: 100%;
+        visible: inp.text.is-empty; text: root.placeholder;
+        font-size: 12.5px; color: Theme.dim;
+        vertical-alignment: center; overflow: elide;
+    }
+
+    TouchArea {
+        x: 0; width: 30px; height: 100%;
+        clicked => { inp.focus(); }
+    }
+}
+
+component HeaderCell inherits Rectangle {
+    in property <string> title;
+    in property <int> index;
+    in property <bool> centered: false;
+    callback sort-clicked(int);
+    callback auto-fit(int);
+    callback width-dragged(int, float);
+
+    height: 100%;
+    background: Theme.panel;
+
+    Text {
+        x: 10px; width: max(0px, parent.width - 20px); height: 100%;
+        text: title; font-size: 12.5px; font-weight: 700; color: Theme.dim;
+        horizontal-alignment: centered ? center : left;
+        vertical-alignment: center; overflow: elide;
+    }
+
+    TouchArea {
+        x: 0; width: max(0px, parent.width - 6px); height: parent.height;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { sort-clicked(index); }
+        double-clicked => { auto-fit(index); }
+    }
+
+    TouchArea {
+        property <length> ref-x;
+        x: parent.width - 6px; width: 12px; height: parent.height;
+        mouse-cursor: MouseCursor.ew-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                ref-x = self.absolute-position.x + self.mouse-x;
+            }
+        }
+        moved => {
+            width-dragged(index, (self.absolute-position.x + self.mouse-x - ref-x) / 1px);
+            ref-x = self.absolute-position.x + self.mouse-x;
+        }
+        double-clicked => { auto-fit(index); }
+    }
+
+    Rectangle {
+        x: parent.width - 1px; width: 1px; height: 100%;
+        background: Theme.stroke;
+    }
+}
+
+// 规则 16：单行极简设置开关（无冗长说明副文案，直观清晰）
+component SettingToggleRow inherits Rectangle {
+    in property <string> title;
+    in-out property <bool> checked: false;
+
+    height: 40px;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 12px;
+        alignment: space-between;
+
+        Text {
+            text: root.title;
+            font-size: 13px;
+            font-weight: 500;
+            color: Theme.text;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        Rectangle {
+            width: 44px; height: root.height;
+            LqSwitch {
+                x: 2px; y: (parent.height - self.height) / 2;
+                checked <=> root.checked;
+            }
+        }
+    }
+}
+
+// ===== 主窗口 =====
+export component MainWindow inherits Window {
+    title: root.win-title;
+    default-font-family: "Microsoft YaHei UI";
+    background: Theme.bg;
+    min-width: 860px;
+    min-height: 560px;
+
+    // --- 窗口与导航状态 ---
+    in property <string> win-title: "JSgithub · GitHub 加速器";
+    in property <string> app-version: "1.1.0.0";
+    in property <string> theme-label: "主题: 自动";
+    in property <int> theme-mode: 0; // 0=自动 1=浅色 2=深色
+    in property <bool> is-admin: false;
+    in-out property <int> active-tab: 0; // 0=概览加速 1=节点管理 2=下载加速 3=诊断日志 4=偏好设置
+    in-out property <length> sidebar-w: 184px;
+    in-out property <length> diag-top-h: 168px;
+
+    // --- 运行与动画状态 ---
+    in property <bool> busy: false;
+    in property <bool> accel-running: false;
+    in property <bool> bolt-flash: false;
+    in property <string> progress-text: "";
+    in property <float> progress-ratio: 0.0;
+
+    // --- 加速引擎状态 ---
+    in property <string> hosts-badge-text: "未启用";
+    in property <int> hosts-badge-tone: 0;
+    in property <bool> hosts-enabled: false;
+    in property <int> hosts-count: 0;
+    in property <bool> hosts-readonly: false;
+    in property <string> git-mirror-text: "未启用";
+    in property <bool> git-mirror-on: false;
+    in property <bool> git-tuning-on: false;
+    in property <string> proxy-text: "未检测到";
+    in property <bool> git-proxy-on: false;
+    in property <string> countdown-text: "自动刷新：6h";
+    in property <string> status-bar-text: "就绪";
+    in property <bool> status-is-error: false;
+
+    // --- 5 列候选表（IP / 域名 / 延迟 / 下载速度 / 状态） ---
+    in property <[CandRow]> rows-model;
+    in property <string> cand-summary: "0 节点";
+    in-out property <string> search-text: "";
+    in-out property <int> selected-row: -1;
+    in property <string> h0: "IP 地址";
+    in property <string> h1: "域名";
+    in property <string> h2: "延迟";
+    in property <string> h3: "下载速度";
+    in property <string> h4: "状态";
+    in-out property <bool> col-vis0: true;
+    in-out property <bool> col-vis1: true;
+    in-out property <bool> col-vis2: true;
+    in-out property <bool> col-vis3: true;
+    in-out property <bool> col-vis4: true;
+    in property <length> col-x0: 0px;
+    in property <length> col-x1: 148px;
+    in property <length> col-x2: 528px;
+    in property <length> col-x3: 620px;
+    in property <length> col-x4: 734px;
+    in property <length> col-w0: 148px;
+    in property <length> col-w1: 380px;
+    in property <length> col-w2: 92px;
+    in property <length> col-w3: 114px;
+    in property <length> col-w4: 90px;
+    in property <length> grid-w: 824px;
+
+    // --- 连通性与分级日志 ---
+    in property <string> conn-summary: "未检测";
+    in property <int> conn-level: 0;
+    in property <string> conn-github: "—";
+    in property <string> conn-raw: "—";
+    in property <string> conn-overall: "—";
+    in property <string> conn-proxy: "—";
+    in property <string> conn-time: "—";
+    in property <string> log-text: "";
+    in-out property <int> log-filter: 1;       // 0=DEBUG 1=INFO 2=ERROR
+    in-out property <bool> log-debug-on: false;
+
+    // --- 轻量模态弹窗 ---
+    in-out property <bool> about-visible: false;
+    in-out property <bool> edit-visible: false;
+    in-out property <bool> elevate-visible: false;
+
+    // --- GitHub 更新弹窗 ---
+    in-out property <bool> update-visible: false;
+    in property <string> update-latest: "";
+    in property <string> update-notes: "";
+    in property <string> update-status: "";
+    in property <bool> update-busy: false;
+    in property <bool> update-error: false;
+    in property <bool> update-has-asset: false;
+
+    in property <string> elevate-title: "需要管理员权限";
+    in property <string> elevate-desc: "修改系统 hosts 需要管理员权限，或可直接启用免提权 Git 镜像加速。";
+    in property <bool> elevate-allow-degrade: true;
+
+    // 下载加速页
+    in-out property <string> dl-input-url: "";
+    in-out property <string> dl-mirror: "https://gh-proxy.com/";
+    in-out property <string> dl-branch: "main";
+    in-out property <string> dl-output-url: "";
+    in property <string> dl-hint: "";
+    in property <bool> dl-is-error: false;
+    in property <[MirrorRow]> dl-mirrors-model;
+
+    // 候选编辑弹窗
+    in property <bool> edit-is-new: true;
+    in-out property <string> edit-ip: "";
+    in-out property <string> edit-domain: "";
+    in property <string> edit-error: "";
+
+    // 偏好设置页
+    in-out property <bool> cfg-auto-update: true;
+    in-out property <bool> cfg-auto-check-update: true;
+    in-out property <string> cfg-update-interval-str: "24";
+    in-out property <bool> cfg-doh-enabled: true;
+    in-out property <bool> cfg-strict-tls: true;
+    in-out property <bool> cfg-tls-fallback: true;
+    in-out property <bool> cfg-probe-https: false;
+    in-out property <bool> cfg-keep-on-exit: true;
+    in-out property <bool> cfg-min-to-tray: true;
+    in-out property <bool> cfg-auto-fallback-git: true;
+    in-out property <string> cfg-timeout-str: "2.0";
+    in-out property <string> cfg-interval-str: "6";
+    in-out property <string> cfg-custom-mirrors: "";
+    in property <string> cfg-error: "";
+
+    // --- 回调 ---
+    callback enable-clicked();
+    callback disable-clicked();
+    callback force-restore-clicked();
+    callback update-list-clicked();
+    callback connectivity-clicked();
+    callback cancel-clicked();
+    callback open-settings-clicked();
+    callback theme-cycle-clicked();
+
+    callback git-mirror-toggle-clicked();
+    callback git-tuning-toggle-clicked();
+    callback download-mirrors-test-clicked();
+    callback git-proxy-toggle-clicked();
+
+    callback search-edited(string);
+    callback refresh-list-clicked();
+    callback test-all-clicked();
+    callback test-speed-all-clicked();
+    callback test-selected-clicked();
+    callback delete-selected-clicked();
+    callback add-candidate-clicked();
+
+    callback header-sort-clicked(int);
+    callback header-auto-fit(int);
+    callback header-width-dragged(int, float);
+    callback col-visibility-changed();
+    callback viewport-width-changed(float);
+    callback row-double-clicked(int);
+    callback row-ctx-test(int);
+    callback row-ctx-speed(int);
+    callback row-ctx-copy(int);
+    callback row-ctx-edit(int);
+    callback row-ctx-delete(int);
+
+    callback log-refresh-clicked();
+    callback log-copy-clicked();
+    callback log-open-file-clicked();
+    callback log-filter-changed(int);
+    callback log-debug-toggled(bool);
+
+    callback dl-generate-clicked();
+    callback dl-copy-clicked();
+    callback dl-open-browser-clicked();
+    callback dl-pick-mirror(string);
+    callback dl-toggle-branch();
+
+    callback edit-resolve-dns-clicked();
+    callback edit-confirm-clicked();
+
+    callback settings-save-clicked();
+    callback settings-reset-clicked();
+    callback settings-clean-temps-clicked();
+    callback check-update-clicked();
+    callback update-install-clicked();
+    callback update-open-page-clicked();
+    callback update-dismiss-clicked();
+
+    callback elevate-confirm-uac();
+    callback elevate-confirm-degrade();
+
+    // ===== 根布局 =====
+    VerticalLayout {
+        spacing: 0px;
+        width: 100%;
+        height: 100%;
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            // ===== 左侧矢量导航栏 =====
+            Rectangle {
+                width: max(160px, min(240px, root.sidebar-w));
+                background: Theme.panel;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+
+                    Rectangle {
+                        height: 50px;
+                        background: transparent;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+
+                            Rectangle {
+                                width: 34px; height: 34px; y: 8px;
+                                border-radius: 8px; background: Theme.accent;
+                                Text {
+                                    width: 100%; height: 100%; text: "JS";
+                                    font-size: 14px; font-weight: 800; color: #FFFFFF;
+                                    horizontal-alignment: center; vertical-alignment: center;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center; spacing: 2px;
+                                Text { text: "JSgithub"; font-size: 14px; font-weight: 800; color: Theme.text; }
+                                Text {
+                                    text: root.is-admin ? "管理员" : "普通权限";
+                                    font-size: 11px;
+                                    color: root.is-admin ? Theme.accent : Theme.dim;
+                                }
+                            }
+                        }
+                    }
+
+                    HRule {}
+                    Rectangle { height: 4px; }
+
+                    NavItem {
+                        label: "概览加速"; glyph: 0; selected: root.active-tab == 0;
+                        badge: root.hosts-enabled ? "开" : (root.git-mirror-on ? "镜像" : "");
+                        clicked => { root.active-tab = 0; }
+                    }
+                    NavItem {
+                        label: "节点管理"; glyph: 1; selected: root.active-tab == 1;
+                        badge: root.hosts-count > 0 ? "" + root.hosts-count : "";
+                        clicked => {
+                            root.active-tab = 1;
+                            root.viewport-width-changed(work-area.width / 1px);
+                        }
+                    }
+                    NavItem {
+                        label: "下载加速"; glyph: 2; selected: root.active-tab == 2;
+                        clicked => { root.active-tab = 2; }
+                    }
+                    NavItem {
+                        label: "诊断日志"; glyph: 3; selected: root.active-tab == 3;
+                        clicked => { root.active-tab = 3; root.log-refresh-clicked(); }
+                    }
+                    NavItem {
+                        label: "偏好设置"; glyph: 4; selected: root.active-tab == 4;
+                        clicked => { root.open-settings-clicked(); root.active-tab = 4; }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+                    HRule {}
+                    Rectangle { height: 4px; }
+
+                    // 底部彩色太阳/月亮主题切换按钮
+                    theme-btn := Rectangle {
+                        width: 100%;
+                        height: 32px;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: tbta.has-hover ? Theme.accent : Theme.stroke;
+                        background: tbta.has-hover && !tbta.pressed ? Theme.hover : Theme.card;
+
+                        tbta := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.theme-cycle-clicked(); }
+                        }
+
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 7px;
+
+                            Rectangle {
+                                width: 16px;
+                                height: theme-btn.height;
+                                ThemeGlyph {
+                                    y: (parent.height - self.height) / 2;
+                                    mode: root.theme-mode;
+                                }
+                            }
+
+                            Text {
+                                height: theme-btn.height;
+                                text: root.theme-label;
+                                font-size: 12.5px;
+                                font-weight: 500;
+                                color: Theme.text;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5px 导航栏拖宽分隔条
+            Rectangle {
+                width: 5px;
+                background: nav-split.pressed || nav-split.has-hover ? Theme.accent : Theme.stroke;
+
+                nav-split := TouchArea {
+                    property <length> ref-x;
+                    width: 100%; height: 100%;
+                    mouse-cursor: MouseCursor.ew-resize;
+                    pointer-event(e) => { if (e.kind == PointerEventKind.down) { ref-x = self.absolute-position.x + self.mouse-x; } }
+                    moved => {
+                        let dx = (self.absolute-position.x + self.mouse-x) - ref-x;
+                        ref-x = self.absolute-position.x + self.mouse-x;
+                        root.sidebar-w = max(160px, min(240px, root.sidebar-w + dx));
+                    }
+                    double-clicked => { root.sidebar-w = 184px; }
+                }
+            }
+
+            // ===== 右侧常驻工作区（监听宽度实时回传，彻底消灭表格右侧空白） =====
+            work-area := Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.bg;
+
+                changed width => {
+                    root.viewport-width-changed(self.width / 1px);
+                }
+
+                // ---------- 页 0：概览加速（极简 Hero 仪表盘） ----------
+                if root.active-tab == 0 : VerticalLayout {
+                    padding: 20px;
+                    spacing: 16px;
+
+                    // 1) Hero 主控卡
+                    Rectangle {
+                        background: Theme.card;
+                        border-width: 1px;
+                        border-color: root.accel-running ? Theme.accent : (root.hosts-enabled ? Theme.ok : Theme.stroke);
+                        border-radius: 10px;
+
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 14px;
+
+                            HorizontalLayout {
+                                spacing: 18px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    alignment: start;
+
+                                    Rectangle {
+                                        width: 56px; height: 56px; border-radius: 28px;
+                                        background: root.accel-running ? Theme.accent
+                                                  : root.hosts-enabled ? Theme.ok-soft
+                                                  : root.git-mirror-on ? Theme.accent-soft
+                                                  : Theme.panel;
+                                        border-width: 2px;
+                                        border-color: root.accel-running ? (root.bolt-flash ? #FFE866 : Theme.accent)
+                                                    : root.hosts-enabled ? Theme.ok
+                                                    : root.git-mirror-on ? Theme.accent
+                                                    : Theme.stroke;
+                                        animate border-color { duration: 170ms; easing: ease-in-out; }
+
+                                        BoltIcon {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            icon-size: 28px;
+                                            icon-color: root.accel-running ? (root.bolt-flash ? #FFE866 : #FFFFFF)
+                                                      : root.hosts-enabled ? Theme.ok
+                                                      : root.git-mirror-on ? Theme.accent
+                                                      : Theme.dim;
+                                            icon-opacity: root.accel-running ? (root.bolt-flash ? 1.0 : 0.28) : 1.0;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 6px;
+
+                                        HorizontalLayout {
+                                            spacing: 10px; alignment: start;
+                                            Text {
+                                                text: root.accel-running ? "正在加速"
+                                                    : root.hosts-enabled ? "加速已生效"
+                                                    : root.git-mirror-on ? "镜像加速中"
+                                                    : "未启用加速";
+                                                font-size: 19px; font-weight: 800; color: Theme.text;
+                                                vertical-alignment: center;
+                                            }
+                                            StatusPill { text: root.hosts-badge-text; tone: root.hosts-badge-tone; }
+                                        }
+
+                                        if root.accel-running || root.hosts-enabled || root.hosts-readonly : Text {
+                                            text: root.accel-running ? root.progress-text
+                                                : root.hosts-enabled ? (root.hosts-count + " 个域名生效")
+                                                : "hosts 只读（启用时自动修复）";
+                                            font-size: 12.5px;
+                                            color: root.hosts-readonly && !root.hosts-enabled ? Theme.warn : Theme.dim;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px; alignment: end;
+
+                                    Rectangle {
+                                        y: 8px; height: 40px; width: 150px; border-radius: 8px;
+                                        background: (!root.accel-running && root.busy) ? Theme.panel
+                                                  : (hta.has-hover && !hta.pressed && !root.busy ? Theme.accent-hov : Theme.accent);
+                                        opacity: (!root.accel-running && root.busy) ? 0.55 : 1.0;
+
+                                        hta := TouchArea {
+                                            enabled: !root.busy;
+                                            mouse-cursor: !root.busy ? MouseCursor.pointer : MouseCursor.default;
+                                            clicked => { root.enable-clicked(); }
+                                        }
+
+                                        HorizontalLayout {
+                                            alignment: center; spacing: 7px;
+                                            Rectangle {
+                                                width: 16px; height: parent.height;
+                                                BoltIcon {
+                                                    y: (parent.height - self.height) / 2;
+                                                    icon-size: 16px;
+                                                    icon-color: root.accel-running ? (root.bolt-flash ? #FFE866 : #FFFFFF) : #FFD54F;
+                                                    icon-opacity: root.accel-running ? (root.bolt-flash ? 1.0 : 0.22) : 1.0;
+                                                }
+                                            }
+                                            Text {
+                                                height: parent.height;
+                                                text: root.accel-running ? "加速中…" : (root.hosts-enabled ? "重新优选" : "一键加速");
+                                                font-size: 14px; font-weight: 700; color: #FFFFFF;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    if root.busy : Rectangle {
+                                        y: 8px; height: 40px; width: 72px;
+                                        LqButton { width: 100%; btn-height: 40px; text: "取消"; danger: true; clicked => { root.cancel-clicked(); } }
+                                    }
+
+                                    if !root.busy && root.hosts-enabled : Rectangle {
+                                        y: 8px; height: 40px; width: 92px;
+                                        LqButton { width: 100%; btn-height: 40px; text: "停用加速"; clicked => { root.disable-clicked(); } }
+                                    }
+                                }
+                            }
+
+                            if root.busy : VerticalLayout {
+                                spacing: 6px;
+                                HRule {}
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Text {
+                                        text: root.progress-text; font-size: 12px; font-weight: 600; color: Theme.accent;
+                                        horizontal-stretch: 1; overflow: elide; vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        width: 220px; height: 8px; y: 4px; border-radius: 4px; background: Theme.panel; clip: true;
+                                        Rectangle {
+                                            x: 0px; y: 0px; height: 100%;
+                                            width: root.progress-ratio <= 0.0 ? 64px : parent.width * min(1.0, root.progress-ratio);
+                                            border-radius: 4px; background: Theme.accent;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2) 三张等宽现代能力卡片（数据即说明，零废话）
+                    HorizontalLayout {
+                        spacing: 14px;
+
+                        Rectangle {
+                            horizontal-stretch: 1; height: 158px;
+                            background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+                            VerticalLayout {
+                                padding: 16px; spacing: 8px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "Hosts 直连"; font-size: 14px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    StatusPill { text: root.hosts-enabled ? "已生效" : "未开启"; tone: root.hosts-enabled ? 1 : 0; }
+                                }
+                                Text {
+                                    text: root.hosts-count + " 域名";
+                                    font-size: 22px; font-weight: 800;
+                                    color: root.hosts-enabled ? Theme.ok : Theme.text;
+                                }
+                                Rectangle { vertical-stretch: 1; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LqButton { horizontal-stretch: 1; text: "更新列表"; btn-height: 30px; enabled: !root.busy; clicked => { root.update-list-clicked(); } }
+                                    LqButton { horizontal-stretch: 1; text: "强制还原"; btn-height: 30px; enabled: !root.busy; clicked => { root.force-restore-clicked(); } }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1; height: 158px;
+                            background: Theme.card; border-width: 1px;
+                            border-color: root.git-mirror-on ? Theme.ok : Theme.stroke; border-radius: 10px;
+                            VerticalLayout {
+                                padding: 16px; spacing: 8px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "Git 镜像"; font-size: 14px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    StatusPill { text: root.git-mirror-on ? "已启用" : "未开启"; tone: root.git-mirror-on ? 1 : 0; }
+                                }
+                                Text {
+                                    text: root.git-mirror-on ? root.git-mirror-text : "直连官方";
+                                    font-size: 17px; font-weight: 700;
+                                    color: root.git-mirror-on ? Theme.ok : Theme.dim;
+                                    overflow: elide;
+                                }
+                                Rectangle { vertical-stretch: 1; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LqButton {
+                                        horizontal-stretch: 1; btn-height: 30px;
+                                        text: root.git-mirror-on ? "停用镜像" : "开启镜像";
+                                        active: root.git-mirror-on; enabled: !root.busy;
+                                        clicked => { root.git-mirror-toggle-clicked(); }
+                                    }
+                                    LqButton {
+                                        horizontal-stretch: 1; btn-height: 30px;
+                                        text: "传输调优";
+                                        active: root.git-tuning-on; enabled: !root.busy;
+                                        clicked => { root.git-tuning-toggle-clicked(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1; height: 158px;
+                            background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+                            VerticalLayout {
+                                padding: 16px; spacing: 8px;
+                                HorizontalLayout {
+                                    alignment: space-between;
+                                    Text { text: "代理与节点"; font-size: 14px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    StatusPill { text: root.git-proxy-on ? "代理开" : "就绪"; tone: root.git-proxy-on ? 2 : 0; }
+                                }
+                                Text {
+                                    text: root.proxy-text;
+                                    font-size: 13px; font-weight: 600; color: Theme.dim;
+                                    overflow: elide;
+                                }
+                                Rectangle { vertical-stretch: 1; }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LqButton { horizontal-stretch: 1; text: "节点测速"; btn-height: 30px; enabled: !root.busy; clicked => { root.download-mirrors-test-clicked(); } }
+                                    LqButton { horizontal-stretch: 1; text: "Git 代理"; active: root.git-proxy-on; btn-height: 30px; enabled: !root.busy; clicked => { root.git-proxy-toggle-clicked(); } }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3) 底部连通性与真实速度速览卡
+                    Rectangle {
+                        vertical-stretch: 1; min-height: 136px;
+                        background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+                        VerticalLayout {
+                            padding: 18px; spacing: 12px;
+                            HorizontalLayout {
+                                alignment: space-between;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "实测状态"; font-size: 14px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    StatusPill {
+                                        text: root.conn-summary;
+                                        tone: root.conn-level == 1 ? 1 : (root.conn-level == 2 ? 3 : (root.conn-level == 3 ? 4 : 0));
+                                    }
+                                    if root.conn-time != "—" : Text { text: root.conn-time; font-size: 11.5px; color: Theme.dim; vertical-alignment: center; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LqButton { text: "实测连通与网速"; primary: true; btn-height: 30px; enabled: !root.busy; clicked => { root.connectivity-clicked(); } }
+                                    LqButton { text: "诊断日志"; btn-height: 30px; clicked => { root.active-tab = 3; root.log-refresh-clicked(); } }
+                                }
+                            }
+                            HRule {}
+                            HorizontalLayout {
+                                spacing: 20px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 4px;
+                                    Text { text: "github.com"; font-size: 11.5px; font-weight: 700; color: Theme.dim; }
+                                    Text { text: root.conn-github; font-size: 13px; font-weight: 600; color: Theme.text; overflow: elide; }
+                                }
+                                Rectangle { width: 1px; background: Theme.stroke; }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 4px;
+                                    Text { text: "raw.githubusercontent.com"; font-size: 11.5px; font-weight: 700; color: Theme.dim; }
+                                    Text { text: root.conn-raw; font-size: 13px; font-weight: 600; color: Theme.text; overflow: elide; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---------- 页 1：节点管理（5 列含真实下载速度 + 满宽无留白） ----------
+                if root.active-tab == 1 : VerticalLayout {
+                    spacing: 0px;
+
+                    Rectangle {
+                        height: 54px;
+                        background: Theme.bg;
+
+                        HorizontalLayout {
+                            padding-left: 16px; padding-right: 16px;
+                            padding-top: 11px; padding-bottom: 11px;
+                            spacing: 8px;
+
+                            SearchBox {
+                                horizontal-stretch: 1; min-width: 150px;
+                                text <=> root.search-text;
+                                edited(q) => { root.search-edited(q); }
+                            }
+                            LqButton { text: "更新列表"; enabled: !root.busy; clicked => { root.update-list-clicked(); } }
+                            LqButton { text: "延迟测速"; enabled: !root.busy; clicked => { root.test-all-clicked(); } }
+                            LqButton { text: "真实测速"; primary: true; enabled: !root.busy; clicked => { root.test-speed-all-clicked(); } }
+                            LqButton { text: "测选中"; enabled: !root.busy && root.selected-row >= 0; clicked => { root.test-selected-clicked(); } }
+                            LqButton { text: "添加"; enabled: !root.busy; min-w: 56px; clicked => { root.add-candidate-clicked(); } }
+                            LqButton { text: "删除"; danger: true; min-w: 56px; enabled: !root.busy && root.selected-row >= 0; clicked => { root.delete-selected-clicked(); } }
+                            if root.busy : LqButton { text: "取消"; danger: true; min-w: 56px; clicked => { root.cancel-clicked(); } }
+                        }
+                    }
+
+                    if root.busy : Rectangle {
+                        height: 24px;
+                        background: Theme.accent-soft;
+                        HorizontalLayout {
+                            padding-left: 16px; padding-right: 16px; spacing: 12px;
+                            Text { text: root.progress-text; font-size: 11.5px; font-weight: 600; color: Theme.accent; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                            Rectangle {
+                                width: 180px; height: 6px; y: 9px; border-radius: 3px; background: Theme.card; clip: true;
+                                Rectangle { x: 0px; y: 0px; height: 100%; width: root.progress-ratio <= 0.0 ? 48px : parent.width * min(1.0, root.progress-ratio); border-radius: 3px; background: Theme.accent; }
+                            }
+                        }
+                    }
+
+                    HRule {}
+
+                    // 5 列表头（绝对定位 + 右键列显隐）
+                    Rectangle {
+                        height: 32px;
+                        background: Theme.panel;
+                        clip: true;
+
+                        ContextMenuArea {
+                            width: 100%; height: 100%;
+                            Menu {
+                                MenuItem { title: (root.col-vis0 ? "[显] " : "[隐] ") + "IP 地址"; activated => { root.col-vis0 = !root.col-vis0; root.col-visibility-changed(); } }
+                                MenuItem { title: (root.col-vis1 ? "[显] " : "[隐] ") + "域名"; activated => { root.col-vis1 = !root.col-vis1; root.col-visibility-changed(); } }
+                                MenuItem { title: (root.col-vis2 ? "[显] " : "[隐] ") + "延迟"; activated => { root.col-vis2 = !root.col-vis2; root.col-visibility-changed(); } }
+                                MenuItem { title: (root.col-vis3 ? "[显] " : "[隐] ") + "下载速度"; activated => { root.col-vis3 = !root.col-vis3; root.col-visibility-changed(); } }
+                                MenuItem { title: (root.col-vis4 ? "[显] " : "[隐] ") + "状态"; activated => { root.col-vis4 = !root.col-vis4; root.col-visibility-changed(); } }
+                            }
+
+                            Rectangle {
+                                x: tbl.content-x;
+                                width: root.grid-w;
+                                height: 100%;
+                                background: Theme.panel;
+
+                                if root.col-vis0 : HeaderCell { x: root.col-x0; width: root.col-w0; title: root.h0; index: 0; centered: false; sort-clicked(i) => { root.header-sort-clicked(i); } auto-fit(i) => { root.header-auto-fit(i); } width-dragged(i, dx) => { root.header-width-dragged(i, dx); } }
+                                if root.col-vis1 : HeaderCell { x: root.col-x1; width: root.col-w1; title: root.h1; index: 1; centered: false; sort-clicked(i) => { root.header-sort-clicked(i); } auto-fit(i) => { root.header-auto-fit(i); } width-dragged(i, dx) => { root.header-width-dragged(i, dx); } }
+                                if root.col-vis2 : HeaderCell { x: root.col-x2; width: root.col-w2; title: root.h2; index: 2; centered: true; sort-clicked(i) => { root.header-sort-clicked(i); } auto-fit(i) => { root.header-auto-fit(i); } width-dragged(i, dx) => { root.header-width-dragged(i, dx); } }
+                                if root.col-vis3 : HeaderCell { x: root.col-x3; width: root.col-w3; title: root.h3; index: 3; centered: true; sort-clicked(i) => { root.header-sort-clicked(i); } auto-fit(i) => { root.header-auto-fit(i); } width-dragged(i, dx) => { root.header-width-dragged(i, dx); } }
+                                if root.col-vis4 : HeaderCell { x: root.col-x4; width: root.col-w4; title: root.h4; index: 4; centered: true; sort-clicked(i) => { root.header-sort-clicked(i); } auto-fit(i) => { root.header-auto-fit(i); } width-dragged(i, dx) => { root.header-width-dragged(i, dx); } }
+                            }
+                        }
+                    }
+
+                    HRule {}
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: Theme.card;
+
+                        tbl := ListView {
+                            width: 100%; height: 100%;
+
+                            for row[idx] in root.rows-model : Rectangle {
+                                width: root.grid-w;
+                                height: 29px;
+                                background: idx == root.selected-row ? Theme.sel
+                                          : (Util.mod(idx, 2) == 1 ? Theme.stripe : Theme.card);
+
+                                ContextMenuArea {
+                                    width: 100%; height: 100%;
+                                    Menu {
+                                        MenuItem { title: "真实测速（下载速度）"; activated => { root.selected-row = idx; root.row-ctx-speed(idx); } }
+                                        MenuItem { title: "延迟测速（TCP 443）"; activated => { root.selected-row = idx; root.row-ctx-test(idx); } }
+                                        MenuItem { title: "复制 IP"; activated => { root.selected-row = idx; root.row-ctx-copy(idx); } }
+                                        MenuItem { title: "编辑"; activated => { root.selected-row = idx; root.row-ctx-edit(idx); } }
+                                        MenuItem { title: "删除"; activated => { root.selected-row = idx; root.row-ctx-delete(idx); } }
+                                    }
+
+                                    TouchArea {
+                                        width: 100%; height: 100%;
+                                        clicked => { root.selected-row = idx; }
+                                        double-clicked => { root.selected-row = idx; root.row-double-clicked(idx); }
+                                    }
+
+                                    if root.col-vis0 : Rectangle {
+                                        x: root.col-x0; width: root.col-w0; height: 100%;
+                                        Text { x: 10px; width: max(0px, parent.width - 18px); height: 100%; text: row.ip; font-size: 12.5px; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                        Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: Theme.stroke; }
+                                    }
+                                    if root.col-vis1 : Rectangle {
+                                        x: root.col-x1; width: root.col-w1; height: 100%;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            spacing: 8px;
+                                            alignment: space-between;
+
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                height: parent.height;
+                                                text: row.domain;
+                                                font-size: 12.5px;
+                                                font-weight: row.is-active ? 600 : 400;
+                                                color: Theme.text;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            if row.is-active : Rectangle {
+                                                y: (parent.height - 18px) / 2;
+                                                height: 18px;
+                                                width: 40px;
+                                                border-radius: 9px;
+                                                background: Theme.accent-soft;
+                                                border-width: 1px;
+                                                border-color: Theme.accent;
+
+                                                Text {
+                                                    width: 100%; height: 100%;
+                                                    text: "生效";
+                                                    font-size: 10.5px; font-weight: 700;
+                                                    color: Theme.accent;
+                                                    horizontal-alignment: center; vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: Theme.stroke; }
+                                    }
+                                    if root.col-vis2 : Rectangle {
+                                        x: root.col-x2; width: root.col-w2; height: 100%;
+                                        Text {
+                                            x: 6px; width: max(0px, parent.width - 12px); height: 100%;
+                                            text: row.latency; font-size: 12.5px;
+                                            font-weight: row.status-kind == 1 ? 600 : 400;
+                                            color: row.status-kind == 1 ? Theme.ok : Theme.dim;
+                                            horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                                        }
+                                        Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: Theme.stroke; }
+                                    }
+                                    if root.col-vis3 : Rectangle {
+                                        x: root.col-x3; width: root.col-w3; height: 100%;
+                                        if row.speed-kind == 0 : Text {
+                                            width: 100%; height: 100%;
+                                            text: row.speed; font-size: 12.5px; color: Theme.dim;
+                                            horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                        if row.speed-kind != 0 : Rectangle {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - 20px) / 2;
+                                            height: 20px;
+                                            width: min(parent.width - 14px, max(58px, sptxt.preferred-width + 16px));
+                                            border-radius: 10px;
+                                            background: row.speed-kind == 1 ? Theme.ok-soft
+                                                      : row.speed-kind == 2 ? Theme.warn-soft
+                                                      : Theme.bad-soft;
+
+                                            sptxt := Text {
+                                                width: 100%; height: 100%;
+                                                text: row.speed; font-size: 11.5px; font-weight: 700;
+                                                color: row.speed-kind == 1 ? Theme.ok
+                                                     : row.speed-kind == 2 ? Theme.warn
+                                                     : Theme.bad;
+                                                horizontal-alignment: center; vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: Theme.stroke; }
+                                    }
+                                    if root.col-vis4 : Rectangle {
+                                        x: root.col-x4; width: root.col-w4; height: 100%;
+                                        if row.status-kind == 0 : Text {
+                                            width: 100%; height: 100%;
+                                            text: row.status; font-size: 12px; color: Theme.dim;
+                                            horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                        if row.status-kind != 0 : Rectangle {
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - 20px) / 2;
+                                            height: 20px;
+                                            width: min(parent.width - 14px, max(50px, sttxt.preferred-width + 16px));
+                                            border-radius: 10px;
+                                            background: row.status-kind == 1 ? Theme.ok-soft : Theme.bad-soft;
+
+                                            sttxt := Text {
+                                                width: 100%; height: 100%;
+                                                text: row.status; font-size: 11.5px; font-weight: 700;
+                                                color: row.status-kind == 1 ? Theme.ok : Theme.bad;
+                                                horizontal-alignment: center; vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.rows-model.length == 0 : Text {
+                            width: 100%; height: 100%; text: "暂无节点";
+                            font-size: 13px; color: Theme.dim;
+                            horizontal-alignment: center; vertical-alignment: center;
+                        }
+                    }
+
+                    HRule {}
+
+                    Rectangle {
+                        height: 26px;
+                        background: Theme.panel;
+                        HorizontalLayout {
+                            padding-left: 14px; padding-right: 14px;
+                            Text { text: root.cand-summary; font-size: 11.5px; color: Theme.dim; vertical-alignment: center; }
+                        }
+                    }
+                }
+
+                // ---------- 页 2：下载加速（极简无废话直链页） ----------
+                if root.active-tab == 2 : VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text { text: "下载加速"; font-size: 18px; font-weight: 800; color: Theme.text; vertical-alignment: center; }
+                        LqButton { text: "测速镜像节点"; btn-height: 30px; enabled: !root.busy; clicked => { root.download-mirrors-test-clicked(); } }
+                    }
+
+                    Rectangle {
+                        background: Theme.card;
+                        border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 14px;
+
+                            LqTextField {
+                                placeholder: "粘贴 GitHub 仓库 / .git / Release / Raw 链接…";
+                                text <=> root.dl-input-url;
+                                accepted => { root.dl-generate-clicked(); }
+                            }
+
+                            Flickable {
+                                height: 34px;
+                                content-width: max(self.width, mir-row.preferred-width);
+                                content-height: 34px;
+
+                                mir-row := HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 8px; alignment: start;
+                                    for m in root.dl-mirrors-model : LqButton {
+                                        text: m.prefix + (m.status != "" ? "  " + m.status : "");
+                                        btn-height: 30px;
+                                        primary: m.prefix == root.dl-mirror;
+                                        clicked => { root.dl-pick-mirror(m.prefix); }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px; alignment: start;
+                                Text { text: "Raw CDN"; font-size: 12px; font-weight: 600; color: Theme.dim; vertical-alignment: center; }
+                                LqButton {
+                                    text: "jsDelivr Fastly";
+                                    btn-height: 28px;
+                                    primary: root.dl-mirror == "https://fastly.jsdelivr.net/gh/";
+                                    clicked => { root.dl-pick-mirror("https://fastly.jsdelivr.net/gh/"); }
+                                }
+                                LqButton {
+                                    text: "jsDelivr CF";
+                                    btn-height: 28px;
+                                    primary: root.dl-mirror == "https://testingcf.jsdelivr.net/gh/";
+                                    clicked => { root.dl-pick-mirror("https://testingcf.jsdelivr.net/gh/"); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LqTextField { horizontal-stretch: 1; placeholder: "镜像前缀 https://gh-proxy.com/"; text <=> root.dl-mirror; }
+                                LqButton { text: "分支: " + root.dl-branch; min-w: 96px; clicked => { root.dl-toggle-branch(); } }
+                            }
+
+                            HRule {}
+
+                            LqTextField {
+                                read-only: true;
+                                placeholder: "加速直链结果";
+                                text <=> root.dl-output-url;
+                            }
+
+                            if !root.dl-hint.is-empty : Text {
+                                text: root.dl-hint; font-size: 12px;
+                                color: root.dl-is-error ? Theme.bad : Theme.ok;
+                                wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px; alignment: start;
+                                LqButton { text: "生成链接"; primary: true; min-w: 100px; clicked => { root.dl-generate-clicked(); } }
+                                LqButton { text: "复制"; enabled: !root.dl-output-url.is-empty; clicked => { root.dl-copy-clicked(); } }
+                                LqButton { text: "浏览器打开"; enabled: !root.dl-output-url.is-empty; clicked => { root.dl-open-browser-clicked(); } }
+                            }
+                        }
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                // ---------- 页 3：诊断日志（新增 Debug 开关 + DEBUG/INFO/ERROR 颗粒度切换） ----------
+                if root.active-tab == 3 : VerticalLayout {
+                    spacing: 0px;
+
+                    Rectangle {
+                        height: max(136px, min(260px, root.diag-top-h));
+                        background: Theme.bg;
+                        clip: true;
+
+                        VerticalLayout {
+                            padding: 16px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: "连通性诊断"; font-size: 15px; font-weight: 800; color: Theme.text; vertical-alignment: center; }
+                                    StatusPill {
+                                        text: root.conn-summary;
+                                        tone: root.conn-level == 1 ? 1 : (root.conn-level == 2 ? 3 : (root.conn-level == 3 ? 4 : 0));
+                                    }
+                                    if root.conn-time != "—" : Text { text: root.conn-time; font-size: 11.5px; color: Theme.dim; vertical-alignment: center; }
+                                }
+                                LqButton { text: "立即诊断"; primary: true; btn-height: 28px; enabled: !root.busy; clicked => { root.connectivity-clicked(); } }
+                            }
+
+                            Rectangle {
+                                background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 8px;
+                                VerticalLayout {
+                                    padding: 12px; spacing: 6px;
+                                    HorizontalLayout { spacing: 8px; Text { text: "github.com"; width: 84px; font-size: 12px; font-weight: 600; color: Theme.dim; } Text { text: root.conn-github; font-size: 12.5px; color: Theme.text; horizontal-stretch: 1; overflow: elide; } }
+                                    HorizontalLayout { spacing: 8px; Text { text: "raw 资源"; width: 84px; font-size: 12px; font-weight: 600; color: Theme.dim; } Text { text: root.conn-raw; font-size: 12.5px; color: Theme.text; horizontal-stretch: 1; overflow: elide; } }
+                                    HorizontalLayout { spacing: 8px; Text { text: "系统代理"; width: 84px; font-size: 12px; font-weight: 600; color: Theme.dim; } Text { text: root.conn-proxy; font-size: 12.5px; color: Theme.text; horizontal-stretch: 1; overflow: elide; } }
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 5px;
+                        background: diag-split.pressed || diag-split.has-hover ? Theme.accent : Theme.stroke;
+
+                        diag-split := TouchArea {
+                            property <length> ref-y;
+                            width: 100%; height: 100%;
+                            mouse-cursor: MouseCursor.ns-resize;
+                            pointer-event(e) => { if (e.kind == PointerEventKind.down) { ref-y = self.absolute-position.y + self.mouse-y; } }
+                            moved => {
+                                let dy = (self.absolute-position.y + self.mouse-y) - ref-y;
+                                ref-y = self.absolute-position.y + self.mouse-y;
+                                root.diag-top-h = max(136px, min(260px, root.diag-top-h + dy));
+                            }
+                            double-clicked => { root.diag-top-h = 168px; }
+                        }
+                    }
+
+                    VerticalLayout {
+                        vertical-stretch: 1;
+                        spacing: 0px;
+
+                        // 日志顶栏：标题 + 分段颗粒度(DEBUG / INFO / ERROR) + Debug 采集开关 + 操作按钮
+                        Rectangle {
+                            height: 44px;
+                            background: Theme.panel;
+
+                            HorizontalLayout {
+                                padding-left: 16px; padding-right: 16px;
+                                padding-top: 6px; padding-bottom: 6px;
+                                spacing: 12px;
+                                alignment: space-between;
+
+                                HorizontalLayout {
+                                    spacing: 12px; alignment: start;
+
+                                    Text { text: "日志"; font-size: 13px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+
+                                    // 现代分段颗粒度切换胶囊（DEBUG / INFO / ERROR）
+                                    Rectangle {
+                                        height: 30px;
+                                        y: 1px;
+                                        border-radius: 7px;
+                                        background: Theme.card;
+                                        border-width: 1px;
+                                        border-color: Theme.stroke;
+
+                                        HorizontalLayout {
+                                            padding: 3px;
+                                            spacing: 2px;
+                                            SegItem {
+                                                label: "DEBUG";
+                                                selected: root.log-filter == 0;
+                                                clicked => { root.log-filter = 0; root.log-filter-changed(0); }
+                                            }
+                                            SegItem {
+                                                label: "INFO";
+                                                selected: root.log-filter == 1;
+                                                clicked => { root.log-filter = 1; root.log-filter-changed(1); }
+                                            }
+                                            SegItem {
+                                                label: "ERROR";
+                                                tone: 1;
+                                                selected: root.log-filter == 2;
+                                                clicked => { root.log-filter = 2; root.log-filter-changed(2); }
+                                            }
+                                        }
+                                    }
+
+                                    // Debug 详细采集开关
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text { text: "Debug 采集"; font-size: 12px; font-weight: 600; color: root.log-debug-on ? Theme.accent : Theme.dim; vertical-alignment: center; }
+                                        Rectangle {
+                                            width: 40px; height: 32px;
+                                            LqSwitch {
+                                                y: 5px;
+                                                checked <=> root.log-debug-on;
+                                                toggled(v) => { root.log-debug-toggled(v); }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 8px; alignment: end;
+                                    LqButton { text: "刷新"; btn-height: 28px; min-w: 54px; clicked => { root.log-refresh-clicked(); } }
+                                    LqButton { text: "复制"; btn-height: 28px; min-w: 54px; clicked => { root.log-copy-clicked(); } }
+                                    LqButton { text: "打开文件"; btn-height: 28px; min-w: 76px; clicked => { root.log-open-file-clicked(); } }
+                                }
+                            }
+                        }
+
+                        HRule {}
+
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: Theme.card;
+                            clip: true;
+
+                            ContextMenuArea {
+                                width: 100%; height: 100%;
+                                Menu {
+                                    MenuItem { title: "复制选中"; activated => { log-ti.copy(); } }
+                                    MenuItem { title: "全选"; activated => { log-ti.select-all(); } }
+                                    MenuItem { title: "复制全部"; activated => { root.log-copy-clicked(); } }
+                                }
+
+                                log-flick := Flickable {
+                                    width: 100%; height: 100%;
+                                    content-width: self.width;
+                                    content-height: max(self.height, log-ti.preferred-height + 20px);
+
+                                    log-ti := TextInput {
+                                        x: 12px; y: 10px;
+                                        width: max(60px, log-flick.width - 24px);
+                                        height: max(log-flick.height - 20px, self.preferred-height);
+                                        text: root.log-text;
+                                        read-only: true;
+                                        single-line: false;
+                                        wrap: char-wrap;
+                                        font-size: 12px;
+                                        color: Theme.text;
+                                        selection-background-color: Theme.accent;
+                                        selection-foreground-color: #FFFFFF;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---------- 页 4：偏好设置（规则 16 极简卡片，一屏直览零啰嗦） ----------
+                if root.active-tab == 4 : VerticalLayout {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text { text: "偏好设置"; font-size: 18px; font-weight: 800; color: Theme.text; vertical-alignment: center; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LqButton { text: "清理 .tmp 残留"; enabled: !root.busy; clicked => { root.settings-clean-temps-clicked(); } }
+                            LqButton { text: "恢复默认"; clicked => { root.settings-reset-clicked(); } }
+                            LqButton { text: "保存"; primary: true; min-w: 76px; clicked => { root.settings-save-clicked(); } }
+                        }
+                    }
+
+                    if !root.cfg-error.is-empty : Text { text: root.cfg-error; font-size: 12px; color: Theme.bad; }
+
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: max(self.height, cfg-body.preferred-height + 16px);
+
+                        cfg-body := VerticalLayout {
+                            width: parent.width;
+                            spacing: 12px;
+
+                            Rectangle {
+                                background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 16px; spacing: 2px;
+                                    Text { text: "加速策略"; font-size: 12.5px; font-weight: 700; color: Theme.accent; }
+                                    SettingToggleRow { title: "启用前在线多源更新 IP"; checked <=> root.cfg-auto-update; }
+                                    HRule {}
+                                    SettingToggleRow { title: "DoH 无污染实时解析补充边缘 IP"; checked <=> root.cfg-doh-enabled; }
+                                    HRule {}
+                                    SettingToggleRow { title: "严格 TLS 证书校验"; checked <=> root.cfg-strict-tls; }
+                                    HRule {}
+                                    SettingToggleRow { title: "TLS 网络干扰回退 TCP 可用"; checked <=> root.cfg-tls-fallback; }
+                                    HRule {}
+                                    SettingToggleRow { title: "HTTPS 首字节精确选优"; checked <=> root.cfg-probe-https; }
+                                    HRule {}
+                                    SettingToggleRow { title: "Hosts 受限自动降级 Git 镜像"; checked <=> root.cfg-auto-fallback-git; }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 16px; spacing: 2px;
+                                    Text { text: "运行与托盘"; font-size: 12.5px; font-weight: 700; color: Theme.accent; }
+                                    SettingToggleRow { title: "退出时保留加速状态"; checked <=> root.cfg-keep-on-exit; }
+                                    HRule {}
+                                    SettingToggleRow { title: "关闭窗口最小化到托盘"; checked <=> root.cfg-min-to-tray; }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 16px; spacing: 2px;
+                                    Text { text: "GitHub 更新"; font-size: 12.5px; font-weight: 700; color: Theme.accent; }
+                                    SettingToggleRow { title: "启动时自动检查 GitHub 更新"; checked <=> root.cfg-auto-check-update; }
+                                    HRule {}
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            text: "运行期间自动检查间隔（小时，0=仅启动时）";
+                                            font-size: 12.5px; color: Theme.text;
+                                            vertical-alignment: center; horizontal-stretch: 1;
+                                        }
+                                        LqTextField { width: 80px; placeholder: "24"; text <=> root.cfg-update-interval-str; }
+                                        LqButton { text: "立即检查"; min-w: 82px; clicked => { root.check-update-clicked(); } }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 16px; spacing: 10px;
+                                    Text { text: "参数与镜像"; font-size: 12.5px; font-weight: 700; color: Theme.accent; }
+                                    HorizontalLayout {
+                                        spacing: 14px;
+                                        Text { text: "测速超时(秒)"; font-size: 12.5px; color: Theme.text; vertical-alignment: center; }
+                                        LqTextField { width: 80px; placeholder: "2.0"; text <=> root.cfg-timeout-str; }
+                                        Text { text: "自动刷新(小时)"; font-size: 12.5px; color: Theme.text; vertical-alignment: center; }
+                                        LqTextField { width: 80px; placeholder: "6"; text <=> root.cfg-interval-str; }
+                                    }
+                                    LqTextField { placeholder: "自定义镜像前缀（https://...，空格或逗号分隔）"; text <=> root.cfg-custom-mirrors; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HRule {}
+
+        // ===== 底部状态栏（36px，右下角岚乔蓝「关于」上下留白 5px） =====
+        Rectangle {
+            height: 36px;
+            background: Theme.panel;
+
+            HorizontalLayout {
+                padding-left: 14px; padding-right: 14px;
+                padding-top: 5px; padding-bottom: 5px;
+                spacing: 12px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    horizontal-stretch: 1;
+                    LqButton {
+                        text: "检查更新"; btn-height: 26px; min-w: 80px;
+                        clicked => { root.check-update-clicked(); }
+                    }
+                    Text {
+                        text: root.status-bar-text;
+                        font-size: 12px;
+                        font-weight: root.status-is-error ? 600 : 400;
+                        color: root.status-is-error ? Theme.bad : Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 14px; alignment: end;
+                    Text { text: root.countdown-text; font-size: 11.5px; color: Theme.dim; vertical-alignment: center; }
+                    LqButton {
+                        text: "关于"; primary: true; btn-height: 26px; min-w: 64px;
+                        clicked => { root.about-visible = true; }
+                    }
+                }
+            }
+        }
+    }
+
+    // ===== 模态弹窗 1：岚乔统一关于页（不变） =====
+    if root.about-visible : Rectangle {
+        width: 100%; height: 100%; background: #00000066;
+        TouchArea { width: 100%; height: 100%; clicked => { root.about-visible = false; } }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(430px, parent.width - 40px);
+            height: min(300px, parent.height - 40px);
+            background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+            TouchArea { width: 100%; height: 100%; clicked => {} }
+
+            VerticalLayout {
+                padding: 22px; spacing: 8px;
+                Text { text: "JSgithub"; font-size: 20px; font-weight: 800; color: Theme.text; horizontal-alignment: center; }
+                Text { text: "GitHub 加速器 · 全环境一键加速"; font-size: 12px; color: Theme.dim; horizontal-alignment: center; }
+                HRule {}
+                HorizontalLayout { spacing: 8px; alignment: center; Text { text: "软件版本"; font-size: 12.5px; font-weight: 600; color: Theme.dim; } Text { text: root.app-version; font-size: 12.5px; color: Theme.text; } }
+                HorizontalLayout { spacing: 8px; alignment: center; Text { text: "开发者"; font-size: 12.5px; font-weight: 600; color: Theme.dim; } Text { text: "岚乔"; font-size: 12.5px; color: Theme.text; } }
+                HRule {}
+                Text { text: "Copyright © 2026 岚乔. All rights reserved."; font-size: 10.5px; color: Theme.dim; horizontal-alignment: center; }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    alignment: center;
+                    LqButton { text: "确定"; primary: true; min-w: 88px; btn-height: 30px; clicked => { root.about-visible = false; } }
+                }
+            }
+        }
+    }
+
+    // ===== 模态弹窗 4：GitHub 更新 =====
+    if root.update-visible : Rectangle {
+        width: 100%; height: 100%; background: #00000066;
+        TouchArea {
+            width: 100%; height: 100%;
+            clicked => { if !root.update-busy { root.update-dismiss-clicked(); } }
+        }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(520px, parent.width - 48px);
+            height: min(440px, parent.height - 48px);
+            background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+            TouchArea { width: 100%; height: 100%; clicked => {} }
+
+            VerticalLayout {
+                padding: 22px; spacing: 10px;
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text { text: "发现新版本 v" + root.update-latest; font-size: 18px; font-weight: 800; color: Theme.text; vertical-alignment: center; }
+                    Text { text: "当前 v" + root.app-version; font-size: 11.5px; color: Theme.dim; vertical-alignment: center; }
+                }
+                HRule {}
+                Text { text: "更新内容"; font-size: 12.5px; font-weight: 700; color: Theme.accent; }
+                Flickable {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    content-height: max(self.height, notes-text.preferred-height + 8px);
+                    notes-text := Text {
+                        width: parent.width;
+                        text: root.update-notes;
+                        font-size: 12.5px;
+                        color: Theme.text;
+                        wrap: word-wrap;
+                    }
+                }
+                Text {
+                    text: root.update-status;
+                    font-size: 12px;
+                    color: root.update-error ? Theme.bad : Theme.dim;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px; alignment: end;
+                    LqButton { text: "稍后"; enabled: !root.update-busy; clicked => { root.update-dismiss-clicked(); } }
+                    LqButton {
+                        text: "打开发布页";
+                        primary: !root.update-has-asset;
+                        enabled: !root.update-busy;
+                        clicked => { root.update-open-page-clicked(); }
+                    }
+                    if root.update-has-asset : LqButton {
+                        text: root.update-busy ? "下载中…" : "立即更新";
+                        primary: true;
+                        enabled: !root.update-busy;
+                        clicked => { root.update-install-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ===== 模态弹窗 2：候选添加/编辑 =====
+    if root.edit-visible : Rectangle {
+        width: 100%; height: 100%; background: #00000066;
+        TouchArea { width: 100%; height: 100%; clicked => { root.edit-visible = false; } }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(460px, parent.width - 48px);
+            height: min(280px, parent.height - 48px);
+            background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+            TouchArea { width: 100%; height: 100%; clicked => {} }
+
+            VerticalLayout {
+                padding: 20px; spacing: 10px;
+                Text { text: root.edit-is-new ? "添加节点" : "编辑节点"; font-size: 17px; font-weight: 800; color: Theme.text; }
+                HRule {}
+                HorizontalLayout {
+                    spacing: 8px;
+                    LqTextField { horizontal-stretch: 1; placeholder: "域名（如 github.com）"; text <=> root.edit-domain; }
+                    LqButton { text: "DNS 解析"; min-w: 82px; clicked => { root.edit-resolve-dns-clicked(); } }
+                }
+                LqTextField { placeholder: "公网 IPv4 / IPv6"; text <=> root.edit-ip; accepted => { root.edit-confirm-clicked(); } }
+                if !root.edit-error.is-empty : Text { text: root.edit-error; font-size: 12px; color: Theme.bad; wrap: word-wrap; }
+                Rectangle { vertical-stretch: 1; }
+                HRule {}
+                HorizontalLayout {
+                    spacing: 8px; alignment: end;
+                    LqButton { text: "取消"; clicked => { root.edit-visible = false; } }
+                    LqButton { text: "保存"; primary: true; min-w: 80px; clicked => { root.edit-confirm-clicked(); } }
+                }
+            }
+        }
+    }
+
+    // ===== 模态弹窗 3：权限分流 =====
+    if root.elevate-visible : Rectangle {
+        width: 100%; height: 100%; background: #00000066;
+        TouchArea { width: 100%; height: 100%; clicked => { root.elevate-visible = false; } }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(460px, parent.width - 48px);
+            height: min(220px, parent.height - 48px);
+            background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+            TouchArea { width: 100%; height: 100%; clicked => {} }
+
+            VerticalLayout {
+                padding: 22px; spacing: 10px;
+                Text { text: root.elevate-title; font-size: 17px; font-weight: 800; color: Theme.text; horizontal-alignment: center; }
+                HRule {}
+                Text { text: root.elevate-desc; font-size: 12.5px; color: Theme.text; wrap: word-wrap; horizontal-alignment: center; }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 8px; alignment: center;
+                    LqButton { text: "提权完整加速"; primary: true; min-w: 124px; clicked => { root.elevate-visible = false; root.elevate-confirm-uac(); } }
+                    if root.elevate-allow-degrade : LqButton { text: "免提权 Git 镜像"; min-w: 124px; clicked => { root.elevate-visible = false; root.elevate-confirm-degrade(); } }
+                    LqButton { text: "取消"; min-w: 64px; clicked => { root.elevate-visible = false; } }
+                }
+            }
+        }
+    }
+}

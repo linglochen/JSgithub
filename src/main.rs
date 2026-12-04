@@ -1,0 +1,1968 @@
+// GUI 程序：release 打包无黑窗；debug 构建保留控制台便于排查
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod core;
+mod state;
+mod win32;
+
+use crate::core::config::{self, AppConfig};
+use crate::core::service::{self, ServiceEvent};
+use crate::core::{download, hosts, logger, network, update};
+use crate::state::{AppState, ThemeMode};
+use crate::win32::admin::{self, SingleInstanceGuard};
+use crate::win32::tray::{self, TrayCommand};
+use crate::win32::winpos;
+use slint::{
+    CloseRequestResponse, ComponentHandle, ModelRc, PhysicalPosition, PhysicalSize, SharedString,
+    VecModel,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+slint::include_modules!();
+
+const DEFAULT_LOGICAL_W: f32 = 1180.0;
+const DEFAULT_LOGICAL_H: f32 = 740.0;
+
+struct CliArgs {
+    elevated: bool,
+    action: Option<String>,
+}
+
+fn parse_cli_args() -> CliArgs {
+    let args: Vec<String> = std::env::args().collect();
+    let mut elevated = false;
+    let mut action = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--elevated" => elevated = true,
+            "--action" if i + 1 < args.len() => {
+                action = Some(args[i + 1].clone());
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    CliArgs { elevated, action }
+}
+
+fn format_four_ver(v: &str) -> String {
+    match v.split('.').collect::<Vec<_>>()[..] {
+        [a] => format!("{a}.0.0.0"),
+        [a, b] => format!("{a}.{b}.0.0"),
+        [a, b, c] => format!("{a}.{b}.{c}.0"),
+        [a, b, c, d, ..] => format!("{a}.{b}.{c}.{d}"),
+        _ => "1.1.0.0".to_string(),
+    }
+}
+
+fn apply_theme(ui: &MainWindow, mode: ThemeMode) {
+    let dark = match mode {
+        ThemeMode::Auto => winpos::system_dark(),
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+    };
+    ui.global::<Theme>().set_dark(dark);
+    ui.set_theme_mode(mode.mode_index());
+    ui.set_theme_label(SharedString::from(mode.label()));
+}
+
+fn sync_columns_to_ui(ui: &MainWindow, state: &Arc<Mutex<AppState>>) {
+    let (headers, cx, cw, grid_w, vis) = {
+        let s = state.lock().unwrap();
+        let headers = s.col_headers();
+        let (cx, cw, gw) = s.compute_column_layout();
+        (headers, cx, cw, gw, s.col_vis)
+    };
+    ui.set_h0(SharedString::from(&headers[0]));
+    ui.set_h1(SharedString::from(&headers[1]));
+    ui.set_h2(SharedString::from(&headers[2]));
+    ui.set_h3(SharedString::from(&headers[3]));
+    ui.set_h4(SharedString::from(&headers[4]));
+    ui.set_col_vis0(vis[0]);
+    ui.set_col_vis1(vis[1]);
+    ui.set_col_vis2(vis[2]);
+    ui.set_col_vis3(vis[3]);
+    ui.set_col_vis4(vis[4]);
+    ui.set_col_x0(cx[0]);
+    ui.set_col_x1(cx[1]);
+    ui.set_col_x2(cx[2]);
+    ui.set_col_x3(cx[3]);
+    ui.set_col_x4(cx[4]);
+    ui.set_col_w0(cw[0]);
+    ui.set_col_w1(cw[1]);
+    ui.set_col_w2(cw[2]);
+    ui.set_col_w3(cw[3]);
+    ui.set_col_w4(cw[4]);
+    ui.set_grid_w(grid_w);
+}
+
+fn sync_table_to_ui(ui: &MainWindow, state: &Arc<Mutex<AppState>>) {
+    let (rows, summary, sel) = {
+        let s = state.lock().unwrap();
+        let rows: Vec<CandRow> = s
+            .visible_rows
+            .iter()
+            .map(|r| CandRow {
+                ip: SharedString::from(&r.ip),
+                domain: SharedString::from(&r.domain),
+                latency: SharedString::from(&r.latency_text),
+                speed: SharedString::from(&r.speed_text),
+                speed_kind: r.speed_kind,
+                status: SharedString::from(&r.status_text),
+                status_kind: r.status_kind,
+                is_active: r.is_active,
+            })
+            .collect();
+        (rows, s.candidate_summary(), s.selected_row)
+    };
+    ui.set_rows_model(ModelRc::from(Rc::new(VecModel::from(rows))));
+    ui.set_cand_summary(SharedString::from(summary));
+    ui.set_selected_row(sel);
+}
+
+fn sync_engines_to_ui(ui: &MainWindow, state: &Arc<Mutex<AppState>>) {
+    let (
+        badge_txt,
+        badge_tone,
+        hosts_on,
+        hosts_cnt,
+        hosts_ro,
+        git_on,
+        git_txt,
+        git_tuning_on,
+        proxy_txt,
+        git_proxy_on,
+        countdown,
+        dl_mirrors,
+    ) = {
+        let s = state.lock().unwrap();
+        let (bt, tone) = if s.hosts_enabled {
+            ("Hosts 加速中".to_string(), 1)
+        } else if s.degraded_git_only || s.git_mirror.enabled {
+            ("镜像加速中".to_string(), 2)
+        } else {
+            ("未启用".to_string(), 0)
+        };
+        let git_txt = if !s.git_mirror.git_installed {
+            "未安装 Git".to_string()
+        } else if s.git_mirror.enabled {
+            s.git_mirror
+                .mirror
+                .trim_start_matches("https://")
+                .trim_end_matches('/')
+                .to_string()
+        } else {
+            "未启用".to_string()
+        };
+        let mut dl_rows = Vec::new();
+        for pref in s.config.all_mirrors() {
+            if let Some(p) = s.download_mirrors.iter().find(|m| m.prefix == pref) {
+                dl_rows.push(MirrorRow {
+                    prefix: SharedString::from(&p.prefix),
+                    status: SharedString::from(if p.ok {
+                        format!("{}ms", p.latency_ms)
+                    } else {
+                        "超时".to_string()
+                    }),
+                    ok: p.ok,
+                });
+            } else {
+                dl_rows.push(MirrorRow {
+                    prefix: SharedString::from(&pref),
+                    status: SharedString::from(""),
+                    ok: true,
+                });
+            }
+        }
+        (
+            bt,
+            tone,
+            s.hosts_enabled,
+            s.hosts_count as i32,
+            s.hosts_readonly,
+            s.git_mirror.enabled,
+            git_txt,
+            s.git_tuning_enabled,
+            s.proxy_info.describe(),
+            s.git_proxy_enabled,
+            s.countdown_text(),
+            dl_rows,
+        )
+    };
+
+    ui.set_hosts_badge_text(SharedString::from(&badge_txt));
+    ui.set_hosts_badge_tone(badge_tone);
+    ui.set_hosts_enabled(hosts_on);
+    ui.set_hosts_count(hosts_cnt);
+    ui.set_hosts_readonly(hosts_ro);
+    ui.set_git_mirror_on(git_on);
+    ui.set_git_mirror_text(SharedString::from(git_txt));
+    ui.set_git_tuning_on(git_tuning_on);
+    ui.set_proxy_text(SharedString::from(&proxy_txt));
+    ui.set_conn_proxy(SharedString::from(&proxy_txt));
+    ui.set_git_proxy_on(git_proxy_on);
+    ui.set_countdown_text(SharedString::from(countdown));
+    ui.set_dl_mirrors_model(ModelRc::from(Rc::new(VecModel::from(dl_mirrors))));
+    tray::update_tooltip(&format!("{} - {}", config::APP_TITLE, badge_txt));
+}
+
+fn sync_logs_if_changed(ui: &MainWindow, state: &Arc<Mutex<AppState>>, force: bool) {
+    let cur_seq = logger::log_seq();
+    let filter = {
+        let mut s = state.lock().unwrap();
+        if force || cur_seq != s.last_log_seq {
+            s.last_log_seq = cur_seq;
+            Some(s.log_filter)
+        } else {
+            None
+        }
+    };
+    if let Some(f) = filter {
+        ui.set_log_text(SharedString::from(logger::filtered_text(f)));
+    }
+}
+
+fn sync_settings_to_ui(ui: &MainWindow, cfg: &AppConfig) {
+    ui.set_cfg_auto_update(cfg.auto_update_on_enable);
+    ui.set_cfg_auto_check_update(cfg.auto_check_update_on_start);
+    ui.set_cfg_update_interval_str(SharedString::from(
+        cfg.update_check_interval_hours.to_string(),
+    ));
+    ui.set_cfg_doh_enabled(cfg.doh_discovery_enabled);
+    ui.set_cfg_strict_tls(cfg.strict_tls_verify);
+    ui.set_cfg_tls_fallback(cfg.tls_failure_fallback);
+    ui.set_cfg_probe_https(cfg.selection_probe_https);
+    ui.set_cfg_keep_on_exit(cfg.keep_accel_on_exit);
+    ui.set_cfg_min_to_tray(cfg.minimize_to_tray);
+    ui.set_cfg_auto_fallback_git(cfg.auto_fallback_git_mirror);
+    ui.set_cfg_timeout_str(SharedString::from(format!("{:.1}", cfg.test_timeout_secs)));
+    ui.set_cfg_interval_str(SharedString::from(cfg.refresh_interval_hours.to_string()));
+    ui.set_cfg_custom_mirrors(SharedString::from(cfg.custom_mirrors.join(" ")));
+    ui.set_cfg_error(SharedString::from(""));
+}
+
+fn try_begin_op(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    cancel: &Arc<AtomicBool>,
+    initial_text: &str,
+) -> Option<AppConfig> {
+    let cfg = {
+        let mut s = state.lock().unwrap();
+        if s.op_running {
+            return None;
+        }
+        s.op_running = true;
+        s.config.clone()
+    };
+    cancel.store(false, Ordering::Release);
+    ui.set_busy(true);
+    ui.set_progress_text(SharedString::from(initial_text));
+    ui.set_progress_ratio(0.0);
+    ui.set_status_is_error(false);
+    ui.set_status_bar_text(SharedString::from(initial_text));
+    Some(cfg)
+}
+
+fn update_progress_text(done: u64, total: u64) -> String {
+    let mb = done as f64 / 1024.0 / 1024.0;
+    if total > 0 {
+        let pct = (done as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+        format!(
+            "正在下载更新… {pct:.0}%（{mb:.1}/{:.1} MB）",
+            total as f64 / 1024.0 / 1024.0
+        )
+    } else {
+        format!("正在下载更新… {mb:.1} MB")
+    }
+}
+
+fn spawn_update_check(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    tx: &Sender<ServiceEvent>,
+    manual: bool,
+) {
+    {
+        let mut s = state.lock().unwrap();
+        if s.update_checking || s.update_downloading {
+            if manual {
+                ui.set_status_is_error(false);
+                ui.set_status_bar_text(SharedString::from("正在检查或下载更新，请稍候…"));
+            }
+            return;
+        }
+        s.update_checking = true;
+    }
+    if manual {
+        ui.set_status_is_error(false);
+        ui.set_status_bar_text(SharedString::from("正在检查 GitHub 最新版本…"));
+    }
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let result = update::check_latest();
+        let _ = tx.send(ServiceEvent::UpdateCheckDone { manual, result });
+    });
+}
+
+fn spawn_update_download(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    tx: &Sender<ServiceEvent>,
+    info: update::UpdateInfo,
+) {
+    {
+        let mut s = state.lock().unwrap();
+        if s.update_downloading {
+            return;
+        }
+        s.update_downloading = true;
+    }
+    ui.set_update_busy(true);
+    ui.set_update_error(false);
+    ui.set_update_status(SharedString::from("正在下载更新…"));
+    let tx_progress = tx.clone();
+    let tx_done = tx.clone();
+    std::thread::spawn(move || {
+        let result = update::download_asset(&info, |done, total| {
+            let _ = tx_progress.send(ServiceEvent::UpdateProgress { done, total });
+        });
+        let _ = tx_done.send(ServiceEvent::UpdateDownloadDone { result });
+    });
+}
+
+fn request_uac_or_run(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    action_name: &str,
+    allow_degrade: bool,
+    desc: &str,
+) -> bool {
+    if state.lock().unwrap().is_admin {
+        return true;
+    }
+    state.lock().unwrap().pending_elevate_action = action_name.to_string();
+    ui.set_elevate_title(SharedString::from("需要管理员权限"));
+    ui.set_elevate_desc(SharedString::from(desc));
+    ui.set_elevate_allow_degrade(allow_degrade);
+    ui.set_elevate_visible(true);
+    false
+}
+
+fn dispatch_enable(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    tx: &Sender<ServiceEvent>,
+    cancel: &Arc<AtomicBool>,
+    silent: bool,
+) {
+    if !silent
+        && !request_uac_or_run(
+            ui,
+            state,
+            "enable",
+            true,
+            "修改系统 hosts 需要管理员权限，或可直接启用免提权 Git 镜像加速。",
+        )
+    {
+        return;
+    }
+    let Some(cfg) = try_begin_op(ui, state, cancel, "正在启动一键加速…") else {
+        return;
+    };
+    ui.set_accel_running(true);
+    ui.set_bolt_flash(true);
+    let tx = tx.clone();
+    let cancel = cancel.clone();
+    std::thread::spawn(move || {
+        service::run_enable_accel(&tx, &cfg, &cancel, silent);
+    });
+}
+
+fn dispatch_disable_or_restore(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    tx: &Sender<ServiceEvent>,
+    cancel: &Arc<AtomicBool>,
+    action: &str,
+) {
+    if !request_uac_or_run(ui, state, action, false, "还原系统 hosts 需要管理员权限。")
+    {
+        return;
+    }
+    let Some(cfg) = try_begin_op(ui, state, cancel, "正在还原原始 hosts…") else {
+        return;
+    };
+    let tx = tx.clone();
+    std::thread::spawn(move || service::run_disable_or_restore(&tx, &cfg));
+}
+
+fn dispatch_cleanup_temps(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    tx: &Sender<ServiceEvent>,
+    cancel: &Arc<AtomicBool>,
+) {
+    if !request_uac_or_run(
+        ui,
+        state,
+        "clean",
+        false,
+        "清理系统目录 hosts.*.tmp 残留需要管理员权限。",
+    ) {
+        return;
+    }
+    let Some(cfg) = try_begin_op(ui, state, cancel, "正在清理残留临时文件…") else {
+        return;
+    };
+    let tx = tx.clone();
+    std::thread::spawn(move || service::run_cleanup_temps(&tx, &cfg));
+}
+
+fn handle_file_drop(ui: &MainWindow, state: &Arc<Mutex<AppState>>, path: PathBuf) {
+    if !path.is_file() {
+        return;
+    }
+    match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            let parsed = hosts::parse_pairs(&content);
+            let (allowed, rejected) = hosts::filter_allowed_entries(&parsed);
+            if allowed.is_empty() {
+                let msg = format!("拖入文件无合法 GitHub 公网节点（已过滤 {rejected} 条）");
+                logger::warn(&msg);
+                ui.set_status_is_error(true);
+                ui.set_status_bar_text(SharedString::from(msg));
+                return;
+            }
+            match hosts::merge_remote_into_local(&allowed, false) {
+                Ok((added, total)) => {
+                    if let Ok(pairs) = hosts::load_candidate_pairs() {
+                        let mut s = state.lock().unwrap();
+                        s.raw_pairs = pairs;
+                        s.rebuild_visible_rows();
+                    }
+                    sync_table_to_ui(ui, state);
+                    let msg = format!("已导入：新增 {added} 条（共 {total} 条）");
+                    logger::info(&msg);
+                    ui.set_status_is_error(false);
+                    ui.set_status_bar_text(SharedString::from(msg));
+                }
+                Err(e) => {
+                    logger::error(format!("合并拖入文件失败：{e}"));
+                    ui.set_status_is_error(true);
+                    ui.set_status_bar_text(SharedString::from(format!("导入失败：{e}")));
+                }
+            }
+        }
+        Err(e) => {
+            logger::error(format!("读取拖入文件失败：{e}"));
+            ui.set_status_is_error(true);
+            ui.set_status_bar_text(SharedString::from(format!("读取失败：{e}")));
+        }
+    }
+}
+
+fn perform_clean_exit(
+    state: &Arc<Mutex<AppState>>,
+    single_guard: &Arc<Mutex<Option<SingleInstanceGuard>>>,
+) {
+    let (keep_on_exit, hosts_on, is_adm, cfg) = {
+        let s = state.lock().unwrap();
+        (
+            s.config.keep_accel_on_exit,
+            s.hosts_enabled,
+            s.is_admin,
+            s.config.clone(),
+        )
+    };
+    let _ = config::save_config(&cfg);
+    if !keep_on_exit && hosts_on && is_adm {
+        logger::info("按设置退出前自动还原系统 hosts");
+        let _ = hosts::restore_from_backup();
+    } else if hosts_on {
+        logger::info("退出时保留已写入的 hosts 加速生效");
+    }
+    tray::stop();
+    if let Ok(mut g) = single_guard.lock() {
+        *g = None;
+    }
+    logger::info("===== JSgithub 退出 =====");
+    let _ = slint::quit_event_loop();
+}
+
+fn main() {
+    let cli = parse_cli_args();
+
+    let Some(guard) = SingleInstanceGuard::acquire(cli.elevated) else {
+        admin::activate_existing_window(config::APP_TITLE);
+        return;
+    };
+    let single_guard = Arc::new(Mutex::new(Some(guard)));
+
+    let cfg = config::load_config();
+    logger::init(config::log_file_path(), cfg.debug_logging);
+    let is_adm = admin::is_admin();
+    logger::info(format!(
+        "===== {} v{} 启动（{}，Debug={}）=====",
+        config::APP_TITLE,
+        config::APP_VERSION,
+        if is_adm { "管理员" } else { "普通权限" },
+        logger::is_debug_enabled()
+    ));
+
+    let app_state = Arc::new(Mutex::new(AppState::new(cfg.clone(), is_adm)));
+    let cancel_token = Arc::new(AtomicBool::new(false));
+    let (svc_tx, svc_rx): (Sender<ServiceEvent>, Receiver<ServiceEvent>) = mpsc::channel();
+    let (tray_tx, tray_rx): (Sender<TrayCommand>, Receiver<TrayCommand>) = mpsc::channel();
+
+    if let Ok(pairs) = hosts::load_candidate_pairs() {
+        let active = hosts::active_accel_pairs();
+        let mut s = app_state.lock().unwrap();
+        s.raw_pairs = pairs;
+        s.active_hosts_pairs = active;
+        s.rebuild_visible_rows();
+    }
+
+    let ui = MainWindow::new().expect("创建 MainWindow 失败");
+    ui.set_win_title(SharedString::from(config::APP_TITLE));
+    ui.set_app_version(SharedString::from(format_four_ver(config::APP_VERSION)));
+    ui.set_is_admin(is_adm);
+    ui.set_dl_mirror(SharedString::from(&cfg.preferred_mirror));
+    ui.set_log_debug_on(cfg.debug_logging);
+    ui.set_log_filter(app_state.lock().unwrap().log_filter);
+
+    let init_mode = app_state.lock().unwrap().theme_mode;
+    apply_theme(&ui, init_mode);
+    sync_settings_to_ui(&ui, &cfg);
+    sync_columns_to_ui(&ui, &app_state);
+    sync_table_to_ui(&ui, &app_state);
+    sync_logs_if_changed(&ui, &app_state, true);
+
+    if let Some((pw, ph, x, y)) =
+        winpos::compute_startup_geometry(DEFAULT_LOGICAL_W, DEFAULT_LOGICAL_H)
+    {
+        ui.window().set_size(PhysicalSize::new(pw, ph));
+        ui.window().set_position(PhysicalPosition::new(x, y));
+    }
+
+    tray::start(tray_tx, config::APP_TITLE.to_string());
+    {
+        let tx = svc_tx.clone();
+        let cfg_init = cfg.clone();
+        std::thread::spawn(move || {
+            service::emit_engine_snapshot(&tx, &cfg_init, false);
+        });
+    }
+
+    {
+        let state = app_state.clone();
+        let guard_ref = single_guard.clone();
+        ui.window().on_close_requested(move || {
+            let min_to_tray = state.lock().unwrap().config.minimize_to_tray;
+            if min_to_tray {
+                winpos::hide_main_window();
+                logger::info("主窗口已最小化至系统托盘");
+                CloseRequestResponse::KeepWindowShown
+            } else {
+                perform_clean_exit(&state, &guard_ref);
+                CloseRequestResponse::HideWindow
+            }
+        });
+    }
+
+    // --- 主操作回调 ---
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_enable_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                dispatch_enable(&ui, &state, &tx, &cancel, false);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_disable_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                dispatch_disable_or_restore(&ui, &state, &tx, &cancel, "disable");
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_force_restore_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                dispatch_disable_or_restore(&ui, &state, &tx, &cancel, "restore");
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_update_list_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在更新 IP 列表…") else {
+                return;
+            };
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = service::run_update_online(&tx, &cfg, false) {
+                    logger::error(&e);
+                    let _ = tx.send(ServiceEvent::OpFinished {
+                        ok: false,
+                        degraded: false,
+                        message: e,
+                        toast: false,
+                    });
+                }
+            });
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_connectivity_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在实测连通性与真实网速…")
+            else {
+                return;
+            };
+            let tx = tx.clone();
+            std::thread::spawn(move || service::run_connectivity(&tx, &cfg));
+        });
+    }
+    {
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_cancel_clicked(move || {
+            cancel.store(true, Ordering::Release);
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_progress_text(SharedString::from("正在取消…"));
+            }
+        });
+    }
+
+    // --- 提权分流 ---
+    {
+        let state = app_state.clone();
+        let guard_ref = single_guard.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_elevate_confirm_uac(move || {
+            let action = {
+                let s = state.lock().unwrap();
+                if s.pending_elevate_action.is_empty() {
+                    "enable".to_string()
+                } else {
+                    s.pending_elevate_action.clone()
+                }
+            };
+            if let Ok(mut g) = guard_ref.lock() {
+                *g = None;
+            }
+            match admin::relaunch_as_admin(&action) {
+                Ok(()) => {
+                    logger::info(format!("已发起 UAC 提权重启（动作：{action}）"));
+                    tray::stop();
+                    let _ = slint::quit_event_loop();
+                }
+                Err(e) => {
+                    if let Ok(mut g) = guard_ref.lock() {
+                        *g = SingleInstanceGuard::acquire(false);
+                    }
+                    logger::warn(&e);
+                    if let Some(ui) = ui_w.upgrade() {
+                        let auto_fb = state.lock().unwrap().config.auto_fallback_git_mirror;
+                        if action == "enable" && auto_fb {
+                            if let Some(cfg) = try_begin_op(
+                                &ui,
+                                &state,
+                                &cancel,
+                                "UAC 已取消，自动降级启用 Git 镜像…",
+                            ) {
+                                ui.set_accel_running(true);
+                                ui.set_bolt_flash(true);
+                                let tx = tx.clone();
+                                std::thread::spawn(move || {
+                                    service::try_degraded_git_mirror(&tx, &cfg, &e);
+                                });
+                            }
+                        } else {
+                            ui.set_status_is_error(true);
+                            ui.set_status_bar_text(SharedString::from(e));
+                        }
+                    }
+                }
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_elevate_confirm_degrade(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在启用免提权 Git 镜像…")
+            else {
+                return;
+            };
+            ui.set_accel_running(true);
+            ui.set_bolt_flash(true);
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                service::try_degraded_git_mirror(&tx, &cfg, "用户选择免提权模式");
+            });
+        });
+    }
+
+    // --- 能力卡片按钮 ---
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_git_mirror_toggle_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在切换 Git 镜像…") else {
+                return;
+            };
+            let tx = tx.clone();
+            std::thread::spawn(move || service::run_toggle_git_mirror(&tx, &cfg));
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_git_tuning_toggle_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在切换 Git 传输调优…")
+            else {
+                return;
+            };
+            let tx = tx.clone();
+            std::thread::spawn(move || service::run_toggle_git_tuning(&tx, &cfg));
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_download_mirrors_test_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在测速下载镜像…")
+            else {
+                return;
+            };
+            let tx = tx.clone();
+            std::thread::spawn(move || service::run_test_download_mirrors(&tx, &cfg));
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_git_proxy_toggle_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在切换 Git 代理…") else {
+                return;
+            };
+            let tx = tx.clone();
+            std::thread::spawn(move || service::run_toggle_git_proxy(&tx, &cfg));
+        });
+    }
+
+    // --- 主题 ---
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_theme_cycle_clicked(move || {
+            let (next_mode, cfg) = {
+                let mut s = state.lock().unwrap();
+                s.theme_mode = s.theme_mode.next();
+                s.config.theme_mode = s.theme_mode.as_str().to_string();
+                (s.theme_mode, s.config.clone())
+            };
+            let _ = config::save_config(&cfg);
+            if let Some(ui) = ui_w.upgrade() {
+                apply_theme(&ui, next_mode);
+            }
+        });
+    }
+
+    // --- 节点管理：搜索 / 延迟测速 / 真实测速 / 测选中 / 删除 / 列宽 / 排序 ---
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_search_edited(move |q| {
+            {
+                let mut s = state.lock().unwrap();
+                s.search_query = q.to_string();
+                s.rebuild_visible_rows();
+            }
+            if let Some(ui) = ui_w.upgrade() {
+                sync_table_to_ui(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_refresh_list_clicked(move || {
+            if let Ok(pairs) = hosts::load_candidate_pairs() {
+                let mut s = state.lock().unwrap();
+                s.raw_pairs = pairs;
+                s.rebuild_visible_rows();
+            }
+            if let Some(ui) = ui_w.upgrade() {
+                sync_table_to_ui(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_test_all_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let ips: Vec<String> = {
+                let s = state.lock().unwrap();
+                s.visible_rows.iter().map(|r| r.ip.clone()).collect()
+            };
+            if ips.is_empty() {
+                return;
+            }
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在并发延迟测速…")
+            else {
+                return;
+            };
+            let tx = tx.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                service::run_test_ips(&tx, ips, cfg.test_timeout_secs, &cancel);
+            });
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_test_speed_all_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let targets: Vec<(String, String)> = {
+                let s = state.lock().unwrap();
+                s.visible_rows
+                    .iter()
+                    .map(|r| (r.ip.clone(), r.domain.clone()))
+                    .collect()
+            };
+            if targets.is_empty() {
+                return;
+            }
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在进行真实下行带宽测速…")
+            else {
+                return;
+            };
+            let tx = tx.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                service::run_test_real_speeds(
+                    &tx,
+                    targets,
+                    cfg.test_timeout_secs.max(3.5),
+                    &cancel,
+                );
+            });
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_test_selected_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let sel = ui.get_selected_row();
+            let pair = {
+                let s = state.lock().unwrap();
+                s.visible_rows
+                    .get(sel as usize)
+                    .map(|r| (r.ip.clone(), r.domain.clone()))
+            };
+            let Some(pair) = pair else { return };
+            let Some(cfg) =
+                try_begin_op(&ui, &state, &cancel, &format!("正在真实测速 {}…", pair.0))
+            else {
+                return;
+            };
+            let tx = tx.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                service::run_test_real_speeds(
+                    &tx,
+                    vec![pair],
+                    cfg.test_timeout_secs.max(3.5),
+                    &cancel,
+                );
+            });
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_delete_selected_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let sel = ui.get_selected_row();
+            let pair = {
+                let s = state.lock().unwrap();
+                s.visible_rows
+                    .get(sel as usize)
+                    .map(|r| (r.ip.clone(), r.domain.clone()))
+            };
+            let Some(pair) = pair else { return };
+            let mut set = HashSet::new();
+            set.insert(pair.clone());
+            match hosts::remove_candidate_pairs(&set) {
+                Ok(_) => {
+                    if let Ok(pairs) = hosts::load_candidate_pairs() {
+                        let mut s = state.lock().unwrap();
+                        s.raw_pairs = pairs;
+                        s.selected_row = -1;
+                        s.rebuild_visible_rows();
+                    }
+                    sync_table_to_ui(&ui, &state);
+                    ui.set_status_bar_text(SharedString::from(format!(
+                        "已删除：{} {}",
+                        pair.0, pair.1
+                    )));
+                }
+                Err(e) => {
+                    ui.set_status_is_error(true);
+                    ui.set_status_bar_text(SharedString::from(format!("删除失败：{e}")));
+                }
+            }
+        });
+    }
+
+    // 表格 5 列排序、拖宽、自适应、显隐、视口宽同步
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_header_sort_clicked(move |col| {
+            {
+                let mut s = state.lock().unwrap();
+                if s.sort_col == col {
+                    s.sort_asc = !s.sort_asc;
+                } else {
+                    s.sort_col = col;
+                    // 下载速度列首次点击默认降序（最快排最上）
+                    s.sort_asc = col != 3;
+                }
+                s.rebuild_visible_rows();
+            }
+            if let Some(ui) = ui_w.upgrade() {
+                sync_columns_to_ui(&ui, &state);
+                sync_table_to_ui(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_header_auto_fit(move |col| {
+            if (0..5).contains(&col) {
+                state.lock().unwrap().auto_fit_column(col as usize);
+                if let Some(ui) = ui_w.upgrade() {
+                    sync_columns_to_ui(&ui, &state);
+                }
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_header_width_dragged(move |col, dx| {
+            if (0..5).contains(&col) {
+                let mut s = state.lock().unwrap();
+                let cur = s.col_base_w[col as usize];
+                s.col_base_w[col as usize] = (cur + dx).clamp(68.0, 680.0);
+            }
+            if let Some(ui) = ui_w.upgrade() {
+                sync_columns_to_ui(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_col_visibility_changed(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            {
+                let mut s = state.lock().unwrap();
+                let mut vis = [
+                    ui.get_col_vis0(),
+                    ui.get_col_vis1(),
+                    ui.get_col_vis2(),
+                    ui.get_col_vis3(),
+                    ui.get_col_vis4(),
+                ];
+                if !vis.iter().any(|&v| v) {
+                    vis[0] = true;
+                }
+                s.col_vis = vis;
+            }
+            sync_columns_to_ui(&ui, &state);
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_viewport_width_changed(move |w| {
+            if w > 120.0 {
+                state.lock().unwrap().table_viewport_w = w;
+                if let Some(ui) = ui_w.upgrade() {
+                    sync_columns_to_ui(&ui, &state);
+                }
+            }
+        });
+    }
+
+    // 右键行菜单与编辑弹窗
+    let edit_origin: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+    {
+        let orig = edit_origin.clone();
+        let ui_w = ui.as_weak();
+        ui.on_add_candidate_clicked(move || {
+            *orig.lock().unwrap() = None;
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_edit_is_new(true);
+                ui.set_edit_ip(SharedString::from(""));
+                ui.set_edit_domain(SharedString::from("github.com"));
+                ui.set_edit_error(SharedString::from(""));
+                ui.set_edit_visible(true);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let orig = edit_origin.clone();
+        let ui_w = ui.as_weak();
+        let open_edit = move |idx: i32| {
+            let pair = {
+                let s = state.lock().unwrap();
+                s.visible_rows
+                    .get(idx as usize)
+                    .map(|r| (r.ip.clone(), r.domain.clone()))
+            };
+            let Some((ip, dom)) = pair else { return };
+            *orig.lock().unwrap() = Some((ip.clone(), dom.clone()));
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_edit_is_new(false);
+                ui.set_edit_ip(SharedString::from(ip));
+                ui.set_edit_domain(SharedString::from(dom));
+                ui.set_edit_error(SharedString::from(""));
+                ui.set_edit_visible(true);
+            }
+        };
+        let open_edit2 = open_edit.clone();
+        ui.on_row_double_clicked(open_edit);
+        ui.on_row_ctx_edit(open_edit2);
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_row_ctx_test(move |idx| {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let ip = {
+                let s = state.lock().unwrap();
+                s.visible_rows.get(idx as usize).map(|r| r.ip.clone())
+            };
+            let Some(ip) = ip else { return };
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, &format!("正在延迟测速 {ip}…"))
+            else {
+                return;
+            };
+            let tx = tx.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                service::run_test_ips(&tx, vec![ip], cfg.test_timeout_secs, &cancel);
+            });
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_row_ctx_speed(move |idx| {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let pair = {
+                let s = state.lock().unwrap();
+                s.visible_rows
+                    .get(idx as usize)
+                    .map(|r| (r.ip.clone(), r.domain.clone()))
+            };
+            let Some(pair) = pair else { return };
+            let Some(cfg) =
+                try_begin_op(&ui, &state, &cancel, &format!("正在真实测速 {}…", pair.0))
+            else {
+                return;
+            };
+            let tx = tx.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                service::run_test_real_speeds(
+                    &tx,
+                    vec![pair],
+                    cfg.test_timeout_secs.max(3.5),
+                    &cancel,
+                );
+            });
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_row_ctx_copy(move |idx| {
+            let ip = {
+                let s = state.lock().unwrap();
+                s.visible_rows.get(idx as usize).map(|r| r.ip.clone())
+            };
+            if let Some(ip) = ip {
+                winpos::copy_text(&ip);
+                if let Some(ui) = ui_w.upgrade() {
+                    ui.set_status_bar_text(SharedString::from(format!("已复制：{ip}")));
+                }
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_row_ctx_delete(move |_idx| {
+            if let Some(ui) = ui_w.upgrade() {
+                ui.invoke_delete_selected_clicked();
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_edit_resolve_dns_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let dom = ui.get_edit_domain().to_string();
+            if dom.trim().is_empty() {
+                ui.set_edit_error(SharedString::from("请先填写域名"));
+                return;
+            }
+            match network::resolve_system_ip(&dom) {
+                Ok(ip) => {
+                    ui.set_edit_ip(SharedString::from(ip));
+                    ui.set_edit_error(SharedString::from(""));
+                }
+                Err(e) => ui.set_edit_error(SharedString::from(e)),
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let orig = edit_origin.clone();
+        let ui_w = ui.as_weak();
+        ui.on_edit_confirm_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let ip = ui.get_edit_ip().trim().to_string();
+            let dom = ui.get_edit_domain().trim().to_ascii_lowercase();
+            if !hosts::is_public_ip(&ip) {
+                ui.set_edit_error(SharedString::from("请输入合法公网 IPv4 或 IPv6"));
+                return;
+            }
+            if !hosts::is_allowed_domain(&dom) {
+                ui.set_edit_error(SharedString::from("请输入合法 GitHub 相关域名"));
+                return;
+            }
+            let old = orig.lock().unwrap().clone();
+            let res = if let Some((old_ip, old_dom)) = old {
+                hosts::replace_candidate_pair(&old_ip, &old_dom, &ip, &dom).map(|_| ())
+            } else {
+                hosts::add_candidate_pair(&ip, &dom)
+            };
+            match res {
+                Ok(()) => {
+                    if let Ok(pairs) = hosts::load_candidate_pairs() {
+                        let mut s = state.lock().unwrap();
+                        s.raw_pairs = pairs;
+                        s.rebuild_visible_rows();
+                    }
+                    sync_table_to_ui(&ui, &state);
+                    ui.set_edit_visible(false);
+                    ui.set_status_bar_text(SharedString::from(format!("已保存：{ip} {dom}")));
+                }
+                Err(e) => ui.set_edit_error(SharedString::from(e)),
+            }
+        });
+    }
+
+    // --- 下载加速页 ---
+    {
+        let ui_w = ui.as_weak();
+        ui.on_dl_pick_mirror(move |m| {
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_dl_mirror(m);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_dl_toggle_branch(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                let cur = ui.get_dl_branch().to_string();
+                ui.set_dl_branch(SharedString::from(if cur == "main" {
+                    "master"
+                } else {
+                    "main"
+                }));
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_dl_generate_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let prefix = ui.get_dl_mirror().to_string();
+            let raw = ui.get_dl_input_url().to_string();
+            let br = ui.get_dl_branch().to_string();
+            match download::resolve_and_build(&prefix, &raw, &br) {
+                Ok((kind, url)) => {
+                    ui.set_dl_output_url(SharedString::from(url));
+                    ui.set_dl_is_error(false);
+                    ui.set_dl_hint(SharedString::from(format!("已生成（{kind}）")));
+                }
+                Err(e) => {
+                    ui.set_dl_is_error(true);
+                    ui.set_dl_hint(SharedString::from(e));
+                }
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_dl_copy_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                let u = ui.get_dl_output_url().to_string();
+                if !u.is_empty() && winpos::copy_text(&u) {
+                    ui.set_dl_is_error(false);
+                    ui.set_dl_hint(SharedString::from("已复制到剪贴板"));
+                }
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_dl_open_browser_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                let u = ui.get_dl_output_url().to_string();
+                if !u.is_empty() {
+                    admin::open_shell(&u);
+                }
+            }
+        });
+    }
+
+    // --- 偏好设置页 ---
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_open_settings_clicked(move || {
+            let cfg = state.lock().unwrap().config.clone();
+            if let Some(ui) = ui_w.upgrade() {
+                sync_settings_to_ui(&ui, &cfg);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_settings_reset_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                sync_settings_to_ui(&ui, &AppConfig::default());
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_settings_save_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let timeout = match ui.get_cfg_timeout_str().trim().parse::<f64>() {
+                Ok(v) if (0.5..=10.0).contains(&v) => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from("测速超时须在 0.5 ~ 10.0 之间"));
+                    return;
+                }
+            };
+            let interval = match ui.get_cfg_interval_str().trim().parse::<u32>() {
+                Ok(v) if v <= 168 => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from("刷新间隔须在 0 ~ 168 之间"));
+                    return;
+                }
+            };
+            let update_interval = match ui.get_cfg_update_interval_str().trim().parse::<u32>() {
+                Ok(v) if v <= 168 => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from("自动检查更新间隔须在 0 ~ 168 之间"));
+                    return;
+                }
+            };
+            let raw_mirrors = ui.get_cfg_custom_mirrors().to_string();
+            let mut custom_mirrors = Vec::new();
+            for token in raw_mirrors.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+                let t = token.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if !t.starts_with("https://") {
+                    ui.set_cfg_error(SharedString::from(format!("镜像须以 https:// 开头：{t}")));
+                    return;
+                }
+                custom_mirrors.push(download::normalize_prefix(t));
+            }
+            let new_cfg = {
+                let mut s = state.lock().unwrap();
+                s.config.auto_update_on_enable = ui.get_cfg_auto_update();
+                s.config.auto_check_update_on_start = ui.get_cfg_auto_check_update();
+                s.config.update_check_interval_hours = update_interval;
+                s.config.doh_discovery_enabled = ui.get_cfg_doh_enabled();
+                s.config.strict_tls_verify = ui.get_cfg_strict_tls();
+                s.config.tls_failure_fallback = ui.get_cfg_tls_fallback();
+                s.config.selection_probe_https = ui.get_cfg_probe_https();
+                s.config.keep_accel_on_exit = ui.get_cfg_keep_on_exit();
+                s.config.minimize_to_tray = ui.get_cfg_min_to_tray();
+                s.config.auto_fallback_git_mirror = ui.get_cfg_auto_fallback_git();
+                s.config.test_timeout_secs = timeout;
+                s.config.refresh_interval_hours = interval;
+                s.config.custom_mirrors = custom_mirrors;
+                s.config.clone()
+            };
+            match config::save_config(&new_cfg) {
+                Ok(()) => {
+                    ui.set_cfg_error(SharedString::from(""));
+                    sync_engines_to_ui(&ui, &state);
+                    logger::info("设置已保存");
+                    ui.set_status_is_error(false);
+                    ui.set_status_bar_text(SharedString::from("设置已保存"));
+                }
+                Err(e) => ui.set_cfg_error(SharedString::from(format!("保存失败：{e}"))),
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_settings_clean_temps_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                dispatch_cleanup_temps(&ui, &state, &tx, &cancel);
+            }
+        });
+    }
+
+    // --- GitHub 更新检查与自更新 ---
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let ui_w = ui.as_weak();
+        ui.on_check_update_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                spawn_update_check(&ui, &state, &tx, true);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let ui_w = ui.as_weak();
+        ui.on_update_install_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let info = state.lock().unwrap().pending_update.clone();
+            if let Some(info) = info {
+                spawn_update_download(&ui, &state, &tx, info);
+            } else {
+                ui.set_update_error(true);
+                ui.set_update_status(SharedString::from("没有可用的更新包，请前往发布页手动下载"));
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        ui.on_update_open_page_clicked(move || {
+            let url = state
+                .lock()
+                .unwrap()
+                .pending_update
+                .as_ref()
+                .map(|u| u.page_url.clone())
+                .unwrap_or_else(|| update::RELEASES_PAGE.to_string());
+            admin::open_shell(&url);
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_update_dismiss_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_update_visible(false);
+            }
+        });
+    }
+
+    // --- 诊断日志：分级过滤 + Debug 采集开关 + 复制/打开 ---
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_log_filter_changed(move |level| {
+            state.lock().unwrap().log_filter = level;
+            if let Some(ui) = ui_w.upgrade() {
+                sync_logs_if_changed(&ui, &state, true);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_log_debug_toggled(move |enabled| {
+            logger::set_debug_enabled(enabled);
+            let cfg = {
+                let mut s = state.lock().unwrap();
+                s.config.debug_logging = enabled;
+                if enabled {
+                    s.log_filter = 0; // 开启 Debug 自动切到 DEBUG 颗粒度视图
+                }
+                s.config.clone()
+            };
+            let _ = config::save_config(&cfg);
+            if let Some(ui) = ui_w.upgrade() {
+                if enabled {
+                    ui.set_log_filter(0);
+                }
+                sync_logs_if_changed(&ui, &state, true);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_log_refresh_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                sync_logs_if_changed(&ui, &state, true);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_log_copy_clicked(move || {
+            let filter = state.lock().unwrap().log_filter;
+            let txt = logger::filtered_text(filter);
+            if winpos::copy_text(&txt) {
+                if let Some(ui) = ui_w.upgrade() {
+                    ui.set_status_bar_text(SharedString::from("已复制当前日志"));
+                }
+            }
+        });
+    }
+    {
+        ui.on_log_open_file_clicked(move || {
+            if let Some(p) = logger::log_path() {
+                admin::open_path(&p);
+            }
+        });
+    }
+
+    // --- 主线程 150ms Timer：装图标与文件拖放子类 ---
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        let icon_done = Arc::new(AtomicBool::new(false));
+        let drop_done = Arc::new(AtomicBool::new(false));
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(150),
+            move || {
+                if !icon_done.load(Ordering::Acquire) && winpos::apply_icon_from_exe_resource() {
+                    icon_done.store(true, Ordering::Release);
+                }
+                if !drop_done.load(Ordering::Acquire) {
+                    let st_c = state.clone();
+                    let ui_c = ui_w.clone();
+                    if winpos::fdrop::install(move |path| {
+                        if let Some(ui) = ui_c.upgrade() {
+                            handle_file_drop(&ui, &st_c, path);
+                        }
+                    }) {
+                        drop_done.store(true, Ordering::Release);
+                    }
+                }
+            },
+        );
+        std::mem::forget(timer);
+    }
+
+    // --- 主线程 60ms 事件泵 ---
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let guard_ref = single_guard.clone();
+        let ui_w = ui.as_weak();
+        let pump = slint::Timer::default();
+        pump.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(60),
+            move || {
+                let Some(ui) = ui_w.upgrade() else { return };
+
+                while let Ok(ev) = svc_rx.try_recv() {
+                    match ev {
+                        ServiceEvent::Progress { text, done, total } => {
+                            ui.set_progress_text(SharedString::from(&text));
+                            ui.set_progress_ratio(if total > 0 {
+                                done as f32 / total as f32
+                            } else {
+                                0.0
+                            });
+                        }
+                        ServiceEvent::ProbeBatch(map) => {
+                            {
+                                let mut s = state.lock().unwrap();
+                                for (k, v) in map {
+                                    s.probe_cache.insert(k, v);
+                                }
+                                s.rebuild_visible_rows();
+                            }
+                            sync_table_to_ui(&ui, &state);
+                        }
+                        ServiceEvent::SpeedBatch(map) => {
+                            {
+                                let mut s = state.lock().unwrap();
+                                for (k, v) in map {
+                                    s.speed_cache.insert(k, v);
+                                }
+                                s.rebuild_visible_rows();
+                            }
+                            sync_table_to_ui(&ui, &state);
+                        }
+                        ServiceEvent::CandidatesChanged(pairs) => {
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.raw_pairs = pairs;
+                                s.rebuild_visible_rows();
+                            }
+                            sync_table_to_ui(&ui, &state);
+                        }
+                        ServiceEvent::ConnectivityDone(rep) => {
+                            ui.set_conn_summary(SharedString::from(&rep.summary));
+                            ui.set_conn_level(rep.level);
+                            ui.set_conn_github(SharedString::from(&rep.github_detail));
+                            ui.set_conn_raw(SharedString::from(&rep.raw_detail));
+                            ui.set_conn_overall(SharedString::from(&rep.overall));
+                            ui.set_conn_proxy(SharedString::from(&rep.proxy_detail));
+                            ui.set_conn_time(SharedString::from(&rep.tested_at));
+                            state.lock().unwrap().connectivity = rep;
+                        }
+                        ServiceEvent::DownloadMirrorsDone(res) => {
+                            if let Some(best) = res.iter().find(|m| m.ok) {
+                                ui.set_dl_mirror(SharedString::from(&best.prefix));
+                                let mut s = state.lock().unwrap();
+                                s.config.preferred_mirror = best.prefix.clone();
+                                s.download_mirrors = res;
+                            } else {
+                                state.lock().unwrap().download_mirrors = res;
+                            }
+                            sync_engines_to_ui(&ui, &state);
+                        }
+                        ServiceEvent::EngineStatusRefresh {
+                            hosts_enabled,
+                            hosts_count,
+                            hosts_readonly,
+                            degraded_git_only,
+                            git_mirror,
+                            git_tuning_enabled,
+                            proxy_info,
+                            git_proxy_enabled,
+                        } => {
+                            {
+                                let active = hosts::active_accel_pairs();
+                                let mut s = state.lock().unwrap();
+                                s.hosts_enabled = hosts_enabled;
+                                s.hosts_count = hosts_count;
+                                s.hosts_readonly = hosts_readonly;
+                                s.degraded_git_only = degraded_git_only;
+                                s.git_mirror = git_mirror;
+                                s.git_tuning_enabled = git_tuning_enabled;
+                                s.proxy_info = proxy_info;
+                                s.git_proxy_enabled = git_proxy_enabled;
+                                s.active_hosts_pairs = active;
+                                s.rebuild_visible_rows();
+                                if hosts_enabled && s.last_refresh_at.is_none() {
+                                    s.last_refresh_at = Some(Instant::now());
+                                }
+                            }
+                            sync_table_to_ui(&ui, &state);
+                            sync_engines_to_ui(&ui, &state);
+                        }
+                        ServiceEvent::OpFinished {
+                            ok,
+                            degraded,
+                            message,
+                            toast,
+                        } => {
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.op_running = false;
+                                if degraded {
+                                    s.degraded_git_only = true;
+                                }
+                                if ok && s.hosts_enabled {
+                                    s.last_refresh_at = Some(Instant::now());
+                                }
+                            }
+                            ui.set_busy(false);
+                            ui.set_accel_running(false);
+                            ui.set_bolt_flash(false);
+                            ui.set_progress_text(SharedString::from(""));
+                            ui.set_status_is_error(!ok);
+                            ui.set_status_bar_text(SharedString::from(&message));
+                            sync_engines_to_ui(&ui, &state);
+                            if toast {
+                                tray::notify(config::APP_TITLE, &message);
+                            }
+                        }
+                        ServiceEvent::UpdateCheckDone { manual, result } => {
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.update_checking = false;
+                                s.last_update_check_at = Some(Instant::now());
+                                match &result {
+                                    Ok(Some(info))
+                                        if update::is_newer(config::APP_VERSION, &info.latest) =>
+                                    {
+                                        s.pending_update = Some(info.clone());
+                                    }
+                                    _ => {
+                                        s.pending_update = None;
+                                    }
+                                }
+                            }
+                            match result {
+                                Ok(Some(info))
+                                    if update::is_newer(config::APP_VERSION, &info.latest) =>
+                                {
+                                    ui.set_update_latest(SharedString::from(&info.latest));
+                                    ui.set_update_notes(SharedString::from(&info.notes));
+                                    ui.set_update_has_asset(info.asset_url.is_some());
+                                    ui.set_update_busy(false);
+                                    ui.set_update_error(false);
+                                    ui.set_update_status(SharedString::from(
+                                        if info.asset_url.is_some() {
+                                            "可直接下载安装，或前往发布页查看完整说明。"
+                                        } else {
+                                            "该版本未提供 exe 资产，请前往发布页下载。"
+                                        },
+                                    ));
+                                    ui.set_update_visible(true);
+                                    ui.set_status_is_error(false);
+                                    ui.set_status_bar_text(SharedString::from(format!(
+                                        "发现新版本 v{}",
+                                        info.latest
+                                    )));
+                                    logger::info(format!(
+                                        "发现 GitHub 新版本：{}（发布于 {}）",
+                                        info.tag, info.published_at
+                                    ));
+                                    tray::notify(
+                                        config::APP_TITLE,
+                                        &format!("发现新版本 {}，点击主窗口查看", info.tag),
+                                    );
+                                }
+                                Ok(Some(_)) => {
+                                    if manual {
+                                        ui.set_status_is_error(false);
+                                        ui.set_status_bar_text(SharedString::from(format!(
+                                            "已是最新版本 v{}",
+                                            config::APP_VERSION
+                                        )));
+                                    } else {
+                                        logger::info(format!(
+                                            "更新检查完成：当前已是最新版本 v{}",
+                                            config::APP_VERSION
+                                        ));
+                                    }
+                                }
+                                Ok(None) => {
+                                    if manual {
+                                        ui.set_status_is_error(false);
+                                        ui.set_status_bar_text(SharedString::from(
+                                            "仓库暂无 Release 版本，请稍后再试",
+                                        ));
+                                    } else {
+                                        logger::info("更新检查完成：仓库暂无 Release 版本");
+                                    }
+                                }
+                                Err(e) => {
+                                    if manual {
+                                        ui.set_status_is_error(true);
+                                        ui.set_status_bar_text(SharedString::from(&e));
+                                    }
+                                    logger::warn(format!("检查更新失败：{e}"));
+                                }
+                            }
+                        }
+                        ServiceEvent::UpdateProgress { done, total } => {
+                            ui.set_update_status(SharedString::from(update_progress_text(
+                                done, total,
+                            )));
+                        }
+                        ServiceEvent::UpdateDownloadDone { result } => {
+                            state.lock().unwrap().update_downloading = false;
+                            match result {
+                                Ok(path) => {
+                                    ui.set_update_busy(false);
+                                    ui.set_update_error(false);
+                                    ui.set_update_status(SharedString::from(
+                                        "更新包已下载，正在重启安装…",
+                                    ));
+                                    match update::launch_installer(&path) {
+                                        Ok(()) => {
+                                            logger::info("更新包已就绪，程序即将退出并完成替换");
+                                            let state_exit = state.clone();
+                                            let guard_exit = guard_ref.clone();
+                                            let restart = slint::Timer::default();
+                                            restart.start(
+                                                slint::TimerMode::SingleShot,
+                                                Duration::from_millis(900),
+                                                move || {
+                                                    perform_clean_exit(&state_exit, &guard_exit);
+                                                },
+                                            );
+                                            std::mem::forget(restart);
+                                        }
+                                        Err(e) => {
+                                            ui.set_update_error(true);
+                                            ui.set_update_status(SharedString::from(format!(
+                                                "启动安装失败：{e}"
+                                            )));
+                                            logger::error(format!("启动更新脚本失败：{e}"));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    ui.set_update_busy(false);
+                                    ui.set_update_error(true);
+                                    ui.set_update_status(SharedString::from(&e));
+                                    logger::error(format!("下载更新失败：{e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                while let Ok(cmd) = tray_rx.try_recv() {
+                    match cmd {
+                        TrayCommand::ShowWindow => winpos::show_main_window(),
+                        TrayCommand::EnableAccel => {
+                            winpos::show_main_window();
+                            dispatch_enable(&ui, &state, &tx, &cancel, false);
+                        }
+                        TrayCommand::DisableAccel => {
+                            dispatch_disable_or_restore(&ui, &state, &tx, &cancel, "disable");
+                        }
+                        TrayCommand::ToggleGitMirror => ui.invoke_git_mirror_toggle_clicked(),
+                        TrayCommand::TestConnectivity => ui.invoke_connectivity_clicked(),
+                        TrayCommand::CleanupTemps => {
+                            dispatch_cleanup_temps(&ui, &state, &tx, &cancel);
+                        }
+                        TrayCommand::OpenLog => {
+                            if let Some(p) = logger::log_path() {
+                                admin::open_path(&p);
+                            }
+                        }
+                        TrayCommand::Exit => perform_clean_exit(&state, &guard_ref),
+                    }
+                }
+
+                sync_logs_if_changed(&ui, &state, false);
+            },
+        );
+        std::mem::forget(pump);
+    }
+
+    // --- 240ms 闪电闪动定时器 ---
+    {
+        let ui_w = ui.as_weak();
+        let bolt_timer = slint::Timer::default();
+        bolt_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(240),
+            move || {
+                if let Some(ui) = ui_w.upgrade() {
+                    if ui.get_accel_running() {
+                        ui.set_bolt_flash(!ui.get_bolt_flash());
+                    }
+                }
+            },
+        );
+        std::mem::forget(bolt_timer);
+    }
+
+    // --- 1 秒倒计时与自动刷新 ---
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        let tick = slint::Timer::default();
+        tick.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(1),
+            move || {
+                let Some(ui) = ui_w.upgrade() else { return };
+                let (cd, should_auto_refresh) = {
+                    let s = state.lock().unwrap();
+                    let cd = s.countdown_text();
+                    let due = s.hosts_enabled
+                        && s.is_admin
+                        && !s.op_running
+                        && s.config.refresh_interval_hours > 0
+                        && s.last_refresh_at.is_some_and(|t| {
+                            t.elapsed().as_secs() >= s.config.refresh_interval_hours as u64 * 3600
+                        });
+                    (cd, due)
+                };
+                ui.set_countdown_text(SharedString::from(cd));
+                if should_auto_refresh {
+                    logger::info("定时自动刷新触发");
+                    dispatch_enable(&ui, &state, &tx, &cancel, true);
+                }
+            },
+        );
+        std::mem::forget(tick);
+    }
+
+    // --- 60 秒 GitHub 更新检查调度 ---
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let ui_w = ui.as_weak();
+        let update_timer = slint::Timer::default();
+        update_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(60),
+            move || {
+                let due = {
+                    let s = state.lock().unwrap();
+                    s.config.update_check_interval_hours > 0
+                        && !s.update_checking
+                        && !s.update_downloading
+                        && s.last_update_check_at.map_or(true, |t| {
+                            t.elapsed().as_secs()
+                                >= s.config.update_check_interval_hours as u64 * 3600
+                        })
+                };
+                if due {
+                    if let Some(ui) = ui_w.upgrade() {
+                        spawn_update_check(&ui, &state, &tx, false);
+                    }
+                }
+            },
+        );
+        std::mem::forget(update_timer);
+    }
+
+    // --- 10 秒 Auto 主题跟随系统 ---
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        let theme_timer = slint::Timer::default();
+        theme_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(10),
+            move || {
+                if state.lock().unwrap().theme_mode == ThemeMode::Auto {
+                    if let Some(ui) = ui_w.upgrade() {
+                        apply_theme(&ui, ThemeMode::Auto);
+                    }
+                }
+            },
+        );
+        std::mem::forget(theme_timer);
+    }
+
+    // --- 提权重启自动续接 ---
+    if let Some(act) = cli.action {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        let once = slint::Timer::default();
+        once.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(350),
+            move || {
+                let Some(ui) = ui_w.upgrade() else { return };
+                logger::info(format!("提权后自动续接：{act}"));
+                match act.as_str() {
+                    "enable" => dispatch_enable(&ui, &state, &tx, &cancel, false),
+                    "disable" | "restore" => {
+                        dispatch_disable_or_restore(&ui, &state, &tx, &cancel, &act)
+                    }
+                    "clean" => dispatch_cleanup_temps(&ui, &state, &tx, &cancel),
+                    _ => {}
+                }
+            },
+        );
+        std::mem::forget(once);
+    }
+
+    // --- 每次启动自动检查一次 GitHub 更新 ---
+    let auto_check_start = app_state
+        .lock()
+        .unwrap()
+        .config
+        .auto_check_update_on_start;
+    if auto_check_start {
+        logger::info("启动自动检查 GitHub 更新");
+        spawn_update_check(&ui, &app_state, &svc_tx, false);
+    } else {
+        app_state.lock().unwrap().last_update_check_at = Some(Instant::now());
+    }
+
+    let _ = ui.run();
+}

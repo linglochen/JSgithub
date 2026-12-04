@@ -1,0 +1,11 @@
+/target/
+/*.exe
+/app.log
+/app.log.*
+/config.json
+/github_hosts.txt
+/git_mirror_backup.json
+/git_tuning_backup.json
+/git_proxy_backup.json
+*.broken
+*.pdb

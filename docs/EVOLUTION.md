@@ -1,0 +1,127 @@
+# 岚乔 GitHub 加速器演进史与坑点档案
+
+> 本文件按 `project-mandatory-workflow` 阶段⑤规范实时维护，记录自项目启动以来的每一次关键变更与踩坑排障历程。
+
+---
+
+## 一、演进日志
+
+## [2026-12-02] 变更 1：项目立项、原源码深度诊断与落地版 PRD 冻结
+- **变更类型**：重构 / 范围冻结
+- **触发原因**：用户要求基于 `898838605/GitHubAccelerator v5.4.0` 源码修复 `hosts` 写入 `WinError 5` 报错与不合理设计，在 `D:\zcod\GIThubjiasu` 使用 Rust + Slint 1.19 按岚乔 UI 标准 v1.7 完全重构，核心目标「无论什么环境下，都能实现一键加速」且失败绝对不留缓存垃圾。
+- **改了什么**：创建并冻结 `docs/PRD.md`（七章节落地版，通过六项自检），初始化 `docs/EVOLUTION.md`。
+- **影响面**：确立完整项目架构、四级容错一键加速链路、方案 A 岚乔 Slint 布局及 `D:\zcod\GIThubjiasu` 目录结构树。
+- **回归验证**：PRD 已对照 `prd-template.md` 六项自检及岚乔 UI 标准 v1.7 / zhufang-slint v1.0 全部核验通过。
+
+## [2026-12-02] 变更 2：Rust + Slint 1.19.1 核心架构与岚乔 UI 全量落地
+- **变更类型**：新增功能 / 重构
+- **触发原因**：阶段③编码实现（严格对照冻结 PRD 与岚乔 UI 标准 v1.7 / zhufang-slint v1.0）
+- **改了什么**：
+  - 构建配置：`Cargo.toml`（锁定 `slint = "1.19.0"` + `renderer-software` + release LTO）、`build.rs`（嵌入 `assets/lanqiao.ico` 与岚乔版本资源）；
+  - 核心引擎：`src/core/{fileio,hosts,network,git_accel,download,proxy,config,logger,service}.rs`（零残留 RAII 守卫、只读属性剥离、原子替换→原地覆写→自动降级 Git 镜像四级容错）；
+  - Win32 集成：`src/win32/{admin,winpos,tray}.rs`（单实例、UAC 续接、run() 前中心上移 4% 定位、150ms 主线程 Timer 装图标与文件拖放子类、纯 Win32 系统托盘）；
+  - UI 与粘合：`ui/window.slint`（单文件岚乔令牌/绝对定位表格/5 个模态弹窗/全居中关于页）、`src/state.rs`、`src/main.rs`。
+- **影响面**：完成项目全部 P0/P1 功能落地。
+- **回归验证**：`cargo check --offline` 首次 0 错误通过；随后消除全部 3 处 Slint 1.19 弃用属性（`viewport-*` → `content-*`）与 6 处 Rust 警告，补充 `fileio` 只读覆写/零残留与 `hosts` 字节无损/白名单单元测试。
+
+## [2026-12-02] 变更 3：Release 打包四查与实机启动探针验收通过
+- **变更类型**：回归验证
+- **触发原因**：阶段③出口闸门自检（岚乔打包四查 + 运行时探针验证）
+- **改了什么**：构建 `target/release/lq-github-accel.exe` 并输出至 `D:\zcod\GIThubjiasu\lq-github-accel.exe`（11.74 MB）。
+- **影响面**：无代码变更，验证交付产物完全达标。
+- **回归验证**：
+  - 单元测试 `cargo test --offline`：4/4 通过，0 警告；
+  - PE 校验：`Subsystem = 2 (Windows GUI)` 无黑窗；`CompanyName = 岚乔`、`FileDescription = 岚乔 GitHub 加速器`、`LegalCopyright = Copyright © 2026 岚乔. All rights reserved.`、`OriginalFilename = lq-github-accel.exe`、`FileVersion = 1.0.0.0`；
+  - 实机启动探针：`Title=[岚乔 GitHub 加速器]`、`W=1196 H=779`、`Pos=(370,105)`（精准中心上移 4%）、`SendMessage(0x8001) == 0x50524F42`（Win32 文件拖放子类健康）、托盘隐藏窗 `LanQiaoGitHubAccelTrayWnd` 就绪。
+
+## [2026-12-02] 变更 4：用户实机验收反馈三项精修（艺术字 G 图标 / 按钮居中修复 / 闪电闪动动画）
+- **变更类型**：修改行为 / 修 bug
+- **触发原因**：用户实机验收截图反馈：① 应用图标内部白色方框改为艺术字 G 居中；② 顶部「设置」及「✓ Git 镜像」因字体缺失 Unicode 符号呈空白占位导致文字右偏；③ 点击开始加速时闪电图标需闪动。
+- **改了什么**：
+  - `assets/lanqiao.ico`：重绘 7 尺寸（16/24/32/48/64/128/256）4× 超采样岚乔蓝渐变圆角图标，内嵌立体白色 Georgia Bold 艺术字 `G` 严格几何居中；
+  - `ui/window.slint`：去除软件渲染器下缺字的 `⚙`/`✓`/`🧹` 字符；为 `LqButton` 增加 `active` 矢量绿点高亮与严格居中布局；新增 `AccelButton` 含纯 Slint `Path` 矢量闪电图标及 `opacity`/`fill` 脉冲闪动动画；
+  - `src/main.rs`：新增 `accel_running`/`bolt_flash` 状态联动与 240ms 轻量闪烁定时器（仅加速执行期间触发，静止零开销）。
+- **影响面**：图标资源与顶部工具栏/加速条交互呈现。
+- **回归验证**：`cargo build --release --offline` 0 警告编译通过并更新 `D:\zcod\GIThubjiasu\lq-github-accel.exe`，实机探针启动验证 `Title=[岚乔 GitHub 加速器]`、`Probe=0x50524F42` 通过。
+
+## [2026-12-02] 变更 5：全面重构现代化 UI 布局（左侧矢量导航轨 + Hero 仪表盘 + 自绘现代开关）
+- **变更类型**：重构 / UI 升级
+- **触发原因**：用户反馈沿用原版平铺堆砌按钮的布局不够美观直观，要求按现代桌面设计重新规划布局，做到逻辑清晰、一眼知道怎么操作、按钮与组件高度现代化，同时保持岚乔统一关于页不变。
+- **改了什么**：
+  - `ui/window.slint`：全新设计「左侧可拖宽 5 项纯矢量导航栏（概览加速 / 节点管理 / 下载加速 / 诊断日志 / 偏好设置）+ 右侧聚焦工作区 + 36px 底部状态栏」；首页打造大号 Hero 状态主控卡（56px 矢量闪电圆徽 + 40px 岚乔蓝大号主按钮 + 加速中双处闪电同步脉冲闪动）与三张等宽能力卡片；将原弹窗的下载链接与设置升级为整洁专属页；新增现代胶囊滑动开关 `LqSwitch` 替代原生 `CheckBox`；全界面图标纯 Slint `Path` 矢量绘制；
+  - `src/main.rs`：同步新增 `hosts_enabled` 绑定与内嵌设置/下载页回调；
+  - `docs/PRD.md`：同步刷新第二章页面结构定义，保持三文档一致。
+- **影响面**：UI 交互体验全面升级，核心加速引擎与零残留逻辑 100% 保持不变。
+- **回归验证**：`cargo build --release --offline` 0 错误 0 警告编译通过并更新 `D:\zcod\GIThubjiasu\lq-github-accel.exe`，实机探针验证窗口启动、尺寸定位与 `0x50524F42` 拖放子类全部通过。
+
+## [2026-12-02] 变更 6：真实网络下载测速、日志 Debug 开关与颗粒度过滤、岚乔标准 v1.8（规则 16）同步落地
+- **变更类型**：新增功能 / 规范升级 / UI 优化
+- **触发原因**：用户要求：① 节点测速除延迟外增加真实网络下载速度（MB/s / KB/s）；② 诊断日志增加 Debug 开关与 `DEBUG / INFO / ERROR` 颗粒度切换；③ 将「避免不必要辅助标签与说明，让布局本身发挥解释作用」写入岚乔标准强制执行并落地本程序；④ 顺手修复切换节点页时表格右侧留白。
+- **改了什么**：
+  - 标准沉淀：升级 `E:\bul\ui-standard\README.md` 与 `lanqiao-ui/SKILL.md` 至 v1.8，新增硬性规则 16（界面自解释、零多余说明书）；
+  - `src/core/network.rs` & `src/core/service.rs`：新增直连指定 IP + TLS SNI 载荷下载的 `measure_real_speed()` 与 4 并发 `test_real_speeds_concurrent()`，实测真实下行吞吐并边测边回传 UI；连通性诊断同步附带实测网速；
+  - `src/core/logger.rs` & `src/core/config.rs`：新增 `LogLevel::Debug`、持久化 `debug_logging` 开关与 `filtered_text(0=DEBUG / 1=INFO / 2=ERROR)` 颗粒度过滤，在网络/TLS/真实测速全链路补充 `[DEBUG]` 埋点；
+  - `src/state.rs`、`ui/window.slint`、`src/main.rs`：表格升级 5 列（新增可排序「下载速度」列），常驻工作区监听宽度彻底消除右侧留白；诊断日志顶栏新增现代分段胶囊 `[ DEBUG | INFO | ERROR ]` 与 `Debug 采集` 滑动开关；全界面按规则 16 精简冗余说明文案。
+- **影响面**：节点测速、连通性诊断、日志系统与全页面精简体验。
+- **回归验证**：`cargo build --release --offline` 0 错误 0 警告编译通过并更新 `D:\zcod\GIThubjiasu\lq-github-accel.exe`，实机探针验证 `Title=[岚乔 GitHub 加速器]`、`Probe=0x50524F42` 通过。
+
+## [2026-12-02] 变更 7：全网实测扩充加速生态（7 源聚合 + DoH 无污染发现 + 7 活镜像/gitclone + jsDelivr Raw CDN + Git 传输调优）
+- **变更类型**：新增功能 / 性能优化
+- **触发原因**：用户要求全网寻找除原参考程序外的可用加速节点与加速方式，全面丰富与优化本程序。
+- **改了什么**：
+  - 全网 25+ 节点本机实测淘汰已失效/假 200 站点（如原版已超时的 `ghfast.top`、`ghproxy.net` 与返回 HTML 的假代理）；
+  - `src/core/config.rs` & `src/core/hosts.rs`：扩展至 7 个实测存活 Hosts 在线源（GitHub520 / `hosts.gitcdn.top` / `ineo6` / `maxiaof` / 3×jsDelivr CDN）、7 个实测返回真实 ZIP 的高速下载镜像（`gh-proxy.org` 824ms 首选、`gh-proxy.com`、`gh-proxy.net`、`gh.dpik.top`、`hk.gh-proxy.com`、`gh.catmak.name`、`ghfile.geekertao.top`）及扩充全球 Azure/Fastly 官方兜底 IP；
+  - `src/core/network.rs` & `src/core/service.rs`：升级为多源并发聚合拉取 + **AliDNS/DNSPod DoH 无污染实时发现引擎**（实测 15~50ms，15 个核心域名实时获取最新边缘 IP）；
+  - `src/core/download.rs`：新增 ZIP `PK` 魔数验真拦截“假 200”广告/限流页；新增 **jsDelivr Fastly / CF 全球 CDN** 单文件 Raw/Blob 一键转换；
+  - `src/core/git_accel.rs`：新增 `gitclone.com` 保底克隆通道与 **Git 协议级传输调优**一键开关（`HTTP/1.1` + 500MB `postBuffer` + 防弱网超时，含 JSON 备份可一键还原）；
+  - `ui/window.slint` & `src/main.rs`：首页接入「传输调优」按钮、下载页接入可横向滚动镜像条与 jsDelivr CDN 按钮、设置页接入 DoH 开关。
+- **影响面**：大幅扩展多通道可用率与节点优选池质量。
+- **回归验证**：`cargo test --offline` 5/5 通过、`cargo build --release --offline` 构建成功并更新 `D:\zcod\GIThubjiasu\lq-github-accel.exe`，实机探针验证 `Title=[岚乔 GitHub 加速器]`、`Probe=0x50524F42` 通过。
+
+## [2026-12-02] 变更 8：交付前终极视觉打磨（彩色日月主题图标 + 5 列黄金比例分摊 + 生效/速度/状态胶囊徽标）
+- **变更类型**：UI 优化
+- **触发原因**：用户确认可以交付，并提出最后两项收尾美化：① 主题切换按钮加入随模式变化的彩色太阳/月亮图标；② 域名列独占剩余宽度导致空白过多，优化表格视觉均衡与美观度。
+- **改了什么**：
+  - `ui/window.slint`：新增纯矢量彩色 `ThemeGlyph`（自动=金日+蓝月双拼、浅色=金橙太阳、深色=星月弯月）；表格「域名」列右侧为当前系统 hosts 生效节点显示蓝色 `生效` 微胶囊；「下载速度」与「状态」列升级为圆角语义胶囊徽标；
+  - `src/state.rs` & `src/core/hosts.rs` & `src/main.rs`：将 5 列剩余视口宽度按 `[0.20, 0.36, 0.13, 0.17, 0.14]` 黄金比例均衡分摊，彻底消除域名列空旷感，并实时同步系统 hosts 生效映射标记。
+- **影响面**：节点表格视觉与主题按钮外观。
+- **回归验证**：`cargo build --release --offline` 0 错误 0 警告编译通过并更新 `D:\zcod\GIThubjiasu\lq-github-accel.exe`，实机探针验证 `Title=[岚乔 GitHub 加速器]`、`Probe=0x50524F42` 通过。
+
+## [2026-12-04] 变更 9：更名 JSgithub、接入 GitHub Release 更新机制并发布开源仓库
+- **变更类型**：新增功能 / 品牌更名 / 发布
+- **触发原因**：用户要求上传 GitHub、项目更名为 `JSgithub`、在底部状态栏增加「检查更新」，并实现启动自动检查与可配置检查间隔；同时在项目说明中鸣谢 `898838605/GitHubAccelerator`。
+- **改了什么**：
+  - 品牌：`Cargo.toml` 包名改为 `jsgithub`、二进制改为 `JSgithub.exe`，窗口标题/侧栏/关于页/托盘/单实例互斥名/User-Agent/数据目录统一更名；版本升至 `1.1.0`；
+  - 更新引擎：新增 `src/core/update.rs`，通过 GitHub Releases API 获取最新 tag、更新说明与 exe 资产；语义化版本比较、HTTPS 下载、PE `MZ` 魔数校验、等待当前进程退出的 cmd 替换脚本与自动重启；
+  - 更新调度：`ServiceEvent` 新增 `UpdateCheckDone / UpdateProgress / UpdateDownloadDone`；启动时自动检查一次，运行期间按设置间隔（默认 24h，0=仅启动）检查；状态栏左侧新增「检查更新」，设置页新增「GitHub 更新」卡片；
+  - 项目说明：新增 `README.md`（功能、构建、更新机制、项目结构、鸣谢与免责声明）、`.gitignore`、`.github/workflows/release.yml`（`v*` tag 自动构建并上传 Release 资产）；
+  - 文档：PRD 更新为 V1.1.0，移除“不包含自动升级器”，补充更新机制范围。
+- **影响面**：程序名称、发布产物名、更新入口、设置页与状态栏布局。
+- **回归验证**：`cargo check --offline` 0 错误 0 警告；`cargo test --offline` 7/7 通过（新增 2 个版本比较测试）；`cargo build --release --offline` 构建成功；实机启动检查更新、状态栏按钮与更新弹窗待发布 v1.1.0 后验证。
+
+---
+
+## 二、坑点档案
+
+## 坑 2：Slint `renderer-software` 下 `⚙`/`✓` 等无变体符号在微软雅黑字体中渲染为空白占位导致按钮文字右偏
+- **症状**：顶部「⚙ 设置」与加速条「✓ Git 镜像」文字视觉偏右，左侧留出约一个字符宽的空白。
+- **定位过程**：核对用户实机截图，对比正常显示的 `🔗`/`⚡` 与空白的 `⚙`/`✓`。
+- **根因**：`Microsoft YaHei UI` 无 `U+2699`(`⚙`) / `U+2713`(`✓`) 字形，且未带 `U+FE0F` 表情变体选择符，软件渲染器回退后按宽度留空但未绘制像素。
+- **解法**：业务按钮统一采用纯中文文字，状态点与闪电图标改用 Slint 原生 `Rectangle` / `Path` 矢量绘制，彻底摆脱系统字形差异并保证绝对居中。
+- **复现条件**：Windows + Slint `renderer-software` 混用特殊 Unicode 符号。
+- **预防**：后续岚乔 Slint 工具的状态标记与主图标一律用原生 `Rectangle`/`Path` 矢量组件，不依赖生僻 Unicode 符号。
+
+## 坑 1：原版 `utils/fileio.py` 遇到只读 `hosts` 引发 `WinError 5` 与 `.tmp` 垃圾堆积连环 Bug
+- **症状**：即使程序已通过 UAC 提权以管理员身份运行，点击「启用加速」在最后一步写入 `C:\Windows\System32\drivers\etc\hosts` 必然抛出 `PermissionError: [WinError 5] 拒绝访问`，且每次失败后 `etc` 目录都多出一个 `hosts.xxxxxxxx.tmp` 文件（用户本机已累积 12 个）。
+- **定位过程**：
+  1. 用 `attrib` 与 `icacls` 实测用户本机 `hosts`，确认其带有只读属性 `R`（`-ar---`），而 `Administrators` 具备完全控制 `(F)`；
+  2. 核查原版 `utils/fileio.py` 第 46–50 行，发现替换前先调 `_copy_mode(path, tmp_path)`，后调 `os.replace(tmp_path, path)`，异常时调 `_remove_quietly(tmp_path)`。
+- **根因**：Windows 下 `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` 覆盖只读目标文件会直接返回 `ERROR_ACCESS_DENIED (5)`；更糟的是 `shutil.copymode` 提前把 `hosts` 的只读属性复制到了 `.tmp` 临时文件上，导致异常清理 `os.unlink(tmp_path)` 同样报 `WinError 5` 被静默吞掉。
+- **解法**：在 Rust `src/core/fileio.rs` 中：
+  1. 绝不向 `.tmp` 复制只读属性；
+  2. 引入 `TempFileGuard`（RAII `Drop`），无论失败/取消/panic 均先清除只读再删除 `.tmp`；
+  3. 写入前自动清除目标 `hosts` 只读属性；
+  4. 若原子替换仍被杀软/EDR 拦截（`WinError 5`），自动清零 `.tmp` 后降级为原地覆盖写入（依托 `hosts.github_backup` 安全网）；
+  5. 提供 `cleanup_stale_temps()` 一键清理系统目录历史遗留的 `hosts.*.tmp`。
+- **复现条件**：目标系统 `hosts` 带 `R` 属性或安装了对 `MoveFileExW` 敏感的终端防护软件。
+- **预防**：所有涉及系统文件写入的模块统一走 `core::fileio::safe_write_bytes`，禁止裸用 `std::fs::rename` 覆盖可能只读的系统文件。
