@@ -43,6 +43,8 @@
 - **一键更新**：发现新版本后可下载 Release 中的 `JSgithub.exe`，程序会生成替换脚本，退出后自动覆盖旧 exe 并重启。
 - **兜底**：如果 Release 没有 exe 资产或下载失败，可直接打开 GitHub 发布页手动下载。
 
+![检查更新](docs/update-check.png)
+
 更新检查只访问 `api.github.com` 和 `github.com`，不会上传任何本地数据。
 
 ---

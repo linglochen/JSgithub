@@ -97,7 +97,7 @@
   - 项目说明：新增 `README.md`（功能、构建、更新机制、项目结构、鸣谢与免责声明）、`.gitignore`、`.github/workflows/release.yml`（`v*` tag 自动构建并上传 Release 资产）；
   - 文档：PRD 更新为 V1.1.0，移除“不包含自动升级器”，补充更新机制范围。
 - **影响面**：程序名称、发布产物名、更新入口、设置页与状态栏布局。
-- **回归验证**：`cargo check --offline` 0 错误 0 警告；`cargo test --offline` 7/7 通过（新增 2 个版本比较测试）；`cargo build --release --offline` 构建成功；实机启动检查更新、状态栏按钮与更新弹窗待发布 v1.1.0 后验证。
+- **回归验证**：`cargo check --offline` 0 错误 0 警告；`cargo test --offline` 7/7 通过（新增 2 个版本比较测试）；`cargo build --release --offline` 构建成功；已发布 `v1.1.0` Release，实机状态栏「检查更新」返回“已是最新版本 v1.1.0”，Release 资产下载 SHA256 与本地构建一致。
 
 ---
 
