@@ -95,7 +95,7 @@
   - 更新引擎：新增 `src/core/update.rs`，通过 GitHub Releases API 获取最新 tag、更新说明与 exe 资产；语义化版本比较、HTTPS 下载、PE `MZ` 魔数校验、等待当前进程退出的 cmd 替换脚本与自动重启；
   - 更新调度：`ServiceEvent` 新增 `UpdateCheckDone / UpdateProgress / UpdateDownloadDone`；启动时自动检查一次，运行期间按设置间隔（默认 24h，0=仅启动）检查；状态栏左侧新增「检查更新」，设置页新增「GitHub 更新」卡片；
   - 项目说明：新增 `README.md`（功能、构建、更新机制、项目结构、鸣谢与免责声明）、`.gitignore`、`.github/workflows/release.yml`（`v*` tag 自动构建并上传 Release 资产）；
-  - 许可证：新增 `LICENSE`（MIT），README 增加 License 章节并保留上游 `898838605/GitHubAccelerator` 的 MIT 版权说明；
+  - 许可证：新增 `LICENSE`（MIT），README 增加 License 章节；上游项目仅在鸣谢中保留链接；
   - 文档：PRD 更新为 V1.0.0.1，移除“不包含自动升级器”，补充更新机制范围。
 - **影响面**：程序名称、发布产物名、更新入口、设置页与状态栏布局。
 - **回归验证**：`cargo check --offline` 0 错误 0 警告；`cargo test --offline` 7/7 通过（新增 2 个版本比较测试）；`cargo build --release --offline` 构建成功；已发布 `v1.0.0.1` Release，实机状态栏「检查更新」返回“已是最新版本 v1.0.0.1”，Release 资产下载 SHA256 与本地构建一致。

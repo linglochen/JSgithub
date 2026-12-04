@@ -134,5 +134,3 @@ ui/
 ## License
 
 本项目基于 MIT License 开源。详见 [LICENSE](LICENSE)。
-
-上游项目 [898838605/GitHubAccelerator](https://github.com/898838605/GitHubAccelerator) 同样采用 MIT License，Copyright (c) 2026 898838605。
