@@ -91,13 +91,14 @@
 - **变更类型**：新增功能 / 品牌更名 / 发布
 - **触发原因**：用户要求上传 GitHub、项目更名为 `JSgithub`、在底部状态栏增加「检查更新」，并实现启动自动检查与可配置检查间隔；同时在项目说明中鸣谢 `898838605/GitHubAccelerator`。
 - **改了什么**：
-  - 品牌：`Cargo.toml` 包名改为 `jsgithub`、二进制改为 `JSgithub.exe`，窗口标题/侧栏/关于页/托盘/单实例互斥名/User-Agent/数据目录统一更名；版本升至 `1.1.0`；
+  - 品牌：`Cargo.toml` 包名改为 `jsgithub`、二进制改为 `JSgithub.exe`，窗口标题/侧栏/关于页/托盘/单实例互斥名/User-Agent/数据目录统一更名；Cargo 包版本 `1.0.0`，Windows 文件版本与界面显示统一为 `1.0.0.1`；
   - 更新引擎：新增 `src/core/update.rs`，通过 GitHub Releases API 获取最新 tag、更新说明与 exe 资产；语义化版本比较、HTTPS 下载、PE `MZ` 魔数校验、等待当前进程退出的 cmd 替换脚本与自动重启；
   - 更新调度：`ServiceEvent` 新增 `UpdateCheckDone / UpdateProgress / UpdateDownloadDone`；启动时自动检查一次，运行期间按设置间隔（默认 24h，0=仅启动）检查；状态栏左侧新增「检查更新」，设置页新增「GitHub 更新」卡片；
   - 项目说明：新增 `README.md`（功能、构建、更新机制、项目结构、鸣谢与免责声明）、`.gitignore`、`.github/workflows/release.yml`（`v*` tag 自动构建并上传 Release 资产）；
-  - 文档：PRD 更新为 V1.1.0，移除“不包含自动升级器”，补充更新机制范围。
+  - 许可证：新增 `LICENSE`（MIT），README 增加 License 章节并保留上游 `898838605/GitHubAccelerator` 的 MIT 版权说明；
+  - 文档：PRD 更新为 V1.0.0.1，移除“不包含自动升级器”，补充更新机制范围。
 - **影响面**：程序名称、发布产物名、更新入口、设置页与状态栏布局。
-- **回归验证**：`cargo check --offline` 0 错误 0 警告；`cargo test --offline` 7/7 通过（新增 2 个版本比较测试）；`cargo build --release --offline` 构建成功；已发布 `v1.1.0` Release，实机状态栏「检查更新」返回“已是最新版本 v1.1.0”，Release 资产下载 SHA256 与本地构建一致。
+- **回归验证**：`cargo check --offline` 0 错误 0 警告；`cargo test --offline` 7/7 通过（新增 2 个版本比较测试）；`cargo build --release --offline` 构建成功；已发布 `v1.0.0.1` Release，实机状态栏「检查更新」返回“已是最新版本 v1.0.0.1”，Release 资产下载 SHA256 与本地构建一致。
 
 ---
 

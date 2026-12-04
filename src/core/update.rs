@@ -316,6 +316,8 @@ mod tests {
         assert!(!is_newer("1.1.0", "1.1.0"));
         assert!(!is_newer("1.1.0", "v1.0.9"));
         assert!(!is_newer("1.1.0", "1.1.0-beta"));
+        assert!(is_newer("1.0.0.1", "1.0.0.2"));
+        assert!(!is_newer("1.0.0.1", "v1.0.0.1"));
     }
 
     #[test]

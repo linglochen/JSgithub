@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const APP_VERSION: &str = "1.0.0.1";
 pub const APP_TITLE: &str = "JSgithub · GitHub 加速器";
 
 pub const DEFAULT_REMOTE_SOURCES: &[&str] = &[

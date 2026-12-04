@@ -59,7 +59,7 @@ fn format_four_ver(v: &str) -> String {
         [a, b] => format!("{a}.{b}.0.0"),
         [a, b, c] => format!("{a}.{b}.{c}.0"),
         [a, b, c, d, ..] => format!("{a}.{b}.{c}.{d}"),
-        _ => "1.1.0.0".to_string(),
+        _ => "1.0.0.1".to_string(),
     }
 }
 
@@ -1952,11 +1952,7 @@ fn main() {
     }
 
     // --- 每次启动自动检查一次 GitHub 更新 ---
-    let auto_check_start = app_state
-        .lock()
-        .unwrap()
-        .config
-        .auto_check_update_on_start;
+    let auto_check_start = app_state.lock().unwrap().config.auto_check_update_on_start;
     if auto_check_start {
         logger::info("启动自动检查 GitHub 更新");
         spawn_update_check(&ui, &app_state, &svc_tx, false);

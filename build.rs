@@ -4,6 +4,7 @@ use std::env;
 
 const APP_NAME: &str = "JSgithub";
 const APP_FILE: &str = "JSgithub.exe";
+const APP_VERSION: &str = "1.0.0.1";
 const YEAR: u16 = 2026;
 
 fn main() {
@@ -17,14 +18,7 @@ fn main() {
     }
 
     let icon = env::var("LANQIAO_ICON").unwrap_or_else(|_| "assets/lanqiao.ico".into());
-    let v = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.0".into());
-    let four = match v.split('.').collect::<Vec<_>>()[..] {
-        [a] => format!("{a}.0.0.0"),
-        [a, b] => format!("{a}.{b}.0.0"),
-        [a, b, c] => format!("{a}.{b}.{c}.0"),
-        [a, b, c, d, ..] => format!("{a}.{b}.{c}.{d}"),
-        _ => "1.1.0.0".into(),
-    };
+    let four = APP_VERSION.to_string();
 
     let mut res = winresource::WindowsResource::new();
     res.set_icon(&icon);

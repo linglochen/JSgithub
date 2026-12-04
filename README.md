@@ -6,6 +6,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-2f6feb)](https://github.com/linglochen/JSgithub/releases)
 [![Rust](https://img.shields.io/badge/Rust-2021-000000?logo=rust)](https://www.rust-lang.org/)
 [![Slint](https://img.shields.io/badge/Slint-1.19-2379F4)](https://slint.dev/)
+[![License](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
 
 ![JSgithub 主界面](docs/screenshot.png)
 
@@ -75,8 +76,8 @@ cargo test
 发布新版本：
 
 ```powershell
-git tag v1.1.1
-git push origin v1.1.1
+git tag v1.0.0.2
+git push origin v1.0.0.2
 ```
 
 推送到 `v*` tag 后，GitHub Actions 会自动在 Windows runner 上构建并把 `JSgithub.exe` 上传到对应 Release。
@@ -127,3 +128,11 @@ ui/
 - 本项目仅用于学习、开发效率与网络连通性研究，请遵守所在地法律法规及 GitHub 服务条款。
 - hosts 加速依赖第三方公开 IP 源与网络环境，无法保证任何时间、任何地区都可用。
 - 本项目不是 GitHub 官方产品，与 GitHub, Inc. 无关联。
+
+---
+
+## License
+
+本项目基于 MIT License 开源。详见 [LICENSE](LICENSE)。
+
+上游项目 [898838605/GitHubAccelerator](https://github.com/898838605/GitHubAccelerator) 同样采用 MIT License，Copyright (c) 2026 898838605。
