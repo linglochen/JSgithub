@@ -112,7 +112,7 @@
   - `ui/window.slint`：偏好设置新增「实时链路守护」卡片（开关、探测间隔、超时），超时默认值同步为 1000ms。
   - 版本：Cargo 包版本 `1.1.0`，exe 文件/产品版本与界面显示统一 `1.1.0.1`；README、PRD 补充实时守护、更新回退与字段规范；重新生成设置页与关于页截图；顺手修复 5 处既有 clippy 告警。
 - **影响面**：后台网络探测与 hosts 自动写入、设置页新增卡片、更新检查/下载链路、版本号与发布产物。
-- **回归验证**：`cargo check` 0 错误；`cargo test` 14/14 通过（新增旧配置默认值、范围钳制、候选收集、核心域名轮转 4 项测试）；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo build --release --locked` 成功；PE `FileVersion/ProductVersion = 1.1.0.1`，本地构建 `13,190,144` 字节、SHA256 `561CED168F882359899D28C52CCD846F1A7A23145666B4A6E1D435FF3ED6A2CF`；GitHub Actions 发布资产同为 `13,190,144` 字节、SHA256 `B6DA26C376543CBD74E6332116C146BE60A650ED843E4379F95DA49C685F87C5`（构建环境差异）；设置页/关于页截图经 Slint 预览程序实拍核对。受当前会话非管理员权限限制，真实 hosts 自动改写切换需提权后实测。
+- **回归验证**：`cargo check` 0 错误；`cargo test` 14/14 通过（新增旧配置默认值、范围钳制、候选收集、核心域名轮转 4 项测试）；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo build --release --locked` 成功；PE `FileVersion/ProductVersion = 1.1.0.1`，本地构建 `13,190,144` 字节、SHA256 `561CED168F882359899D28C52CCD846F1A7A23145666B4A6E1D435FF3ED6A2CF`；GitHub Actions 发布资产同为 `13,190,144` 字节、SHA256 `B6DA26C376543CBD74E6332116C146BE60A650ED843E4379F95DA49C685F87C5`（构建环境差异）；设置页/关于页截图经 Slint 预览程序实拍核对。首次 Actions 发布因 tag 尚未可被 Release API 发现而失败，重跑失败任务后成功，资产 `digest` 与 Release 页面一致。受当前会话非管理员权限限制，真实 hosts 自动改写切换需提权后实测。
 
 ---
 
