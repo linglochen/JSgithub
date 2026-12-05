@@ -1,11 +1,12 @@
 //! GitHub Release 更新检查与便携版自更新
 //!
 //! - 通过 GitHub Releases API 获取最新版本、更新说明与 exe 资产
-//! - 语义化版本比较（支持 `v` 前缀、三段/四段版本）
-//! - 下载资产后校验 PE 魔数，生成等待当前进程退出的 cmd 脚本完成替换并重启
+//! - 直连失败时自动切换到 gh-proxy 加速链路，规避更新检查失败
+//! - 下载资产支持直连 + 多镜像轮询，PE 魔数校验通过后才允许安装
+//! - 生成等待当前进程退出的 cmd 脚本完成替换并重启
 //! - 所有网络操作均在后台线程执行，由 `ServiceEvent` 回主线程
 
-use crate::core::config;
+use crate::core::{config, download, logger};
 use serde::Deserialize;
 use std::fs;
 use std::io::{Read, Write};
@@ -18,6 +19,11 @@ pub const OWNER: &str = "linglochen";
 pub const REPO: &str = "JSgithub";
 /// 发布页（检查失败或没有 exe 资产时的兜底入口）
 pub const RELEASES_PAGE: &str = "https://github.com/linglochen/JSgithub/releases";
+
+const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const API_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub struct UpdateInfo {
@@ -63,7 +69,7 @@ struct GhAsset {
     size: u64,
 }
 
-/// 解析版本号中的数字段，忽略 `v` 前缀与预发布后缀
+/// 提取版本号中的数字段，兼容 `v` 前缀、预发布后缀
 pub fn version_parts(v: &str) -> Vec<u64> {
     v.trim()
         .trim_start_matches(['v', 'V'])
@@ -90,34 +96,83 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
     false
 }
 
-/// 查询 GitHub 最新 Release；仓库还没有 Release 时返回 `Ok(None)`
-pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
-    let url = format!("https://api.github.com/repos/{OWNER}/{REPO}/releases/latest");
+/// 查询 GitHub 最新 Release；直连失败时自动切换加速链路。
+/// 仓库还没有 Release 时返回 `Ok(None)`。
+pub fn check_latest(cfg: &config::AppConfig) -> Result<Option<UpdateInfo>, String> {
+    let direct = format!("https://api.github.com/repos/{OWNER}/{REPO}/releases/latest");
+    let mut endpoints = vec![(direct.clone(), true)];
+    for prefix in mirror_prefixes(cfg).into_iter().take(5) {
+        endpoints.push((format!("{prefix}{direct}"), false));
+    }
+
+    let mut last_err = String::new();
+    for (url, is_direct) in endpoints {
+        match fetch_release(&url) {
+            Ok(Some(info)) => {
+                if !is_direct {
+                    logger::info("更新检查已自动切换 GitHub 加速链路");
+                }
+                return Ok(Some(info));
+            }
+            Ok(None) => {
+                if is_direct {
+                    return Ok(None);
+                }
+                // 镜像返回 404 可能是链路问题，继续尝试下一条链路
+                logger::debug(format!("更新加速链路返回 404，继续尝试：{url}"));
+                last_err = format!("{url} 返回 HTTP 404");
+            }
+            Err(e) => {
+                if is_direct {
+                    logger::warn(format!("GitHub 直连检查失败，尝试加速链路：{e}"));
+                } else {
+                    logger::debug(format!("更新加速链路失败：{url} -> {e}"));
+                }
+                last_err = e;
+            }
+        }
+    }
+
+    Err(if last_err.is_empty() {
+        "检查更新失败：直连与加速链路均不可用".to_string()
+    } else {
+        format!("检查更新失败：{last_err}")
+    })
+}
+
+fn fetch_release(url: &str) -> Result<Option<UpdateInfo>, String> {
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(12))
+        .timeout_connect(API_CONNECT_TIMEOUT)
+        .timeout_read(API_READ_TIMEOUT)
         .user_agent(&format!("JSgithub/{}", config::APP_VERSION))
         .build();
 
     let resp = match agent
-        .get(&url)
+        .get(url)
         .set("Accept", "application/vnd.github+json")
         .set("X-GitHub-Api-Version", "2022-11-28")
         .call()
     {
         Ok(r) => r,
         Err(ureq::Error::Status(404, _)) => return Ok(None),
-        Err(ureq::Error::Status(code, _)) if code == 403 => {
-            return Err("GitHub API 访问频率受限，请稍后重试或前往发布页查看".to_string())
+        Err(ureq::Error::Status(403, _)) => {
+            return Err("GitHub API 请求过于频繁（HTTP 403）".to_string())
         }
-        Err(e) => return Err(format!("检查更新失败：{e}")),
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!("GitHub API 返回 HTTP {code}"))
+        }
+        Err(e) => return Err(format!("连接失败：{e}")),
     };
 
     let text = resp
         .into_string()
-        .map_err(|e| format!("读取更新信息失败：{e}"))?;
+        .map_err(|e| format!("读取响应失败：{e}"))?;
+    parse_release(&text)
+}
+
+fn parse_release(text: &str) -> Result<Option<UpdateInfo>, String> {
     let rel: GhRelease =
-        serde_json::from_str(&text).map_err(|e| format!("解析更新信息失败：{e}"))?;
+        serde_json::from_str(text).map_err(|e| format!("解析更新信息失败：{e}"))?;
 
     if rel.tag_name.trim().is_empty() {
         return Ok(None);
@@ -175,16 +230,17 @@ pub fn check_latest() -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
-/// 下载最新 Release 的 exe 资产到临时目录，返回本地路径
+/// 下载最新 Release 的 exe 资产到临时目录；直连失败时自动轮询加速链路。
 pub fn download_asset(
     info: &UpdateInfo,
+    cfg: &config::AppConfig,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
-    let url = info
+    let direct = info
         .asset_url
         .as_deref()
         .ok_or_else(|| "该版本没有提供 exe 资产，请前往发布页手动下载".to_string())?;
-    if !url.starts_with("https://") {
+    if !direct.starts_with("https://") {
         return Err("更新资产地址不是 HTTPS，已拒绝下载".to_string());
     }
 
@@ -199,29 +255,74 @@ pub fn download_asset(
     let dest = dir.join(name);
     let _ = fs::remove_file(&dest);
 
+    let mut urls = vec![direct.to_string()];
+    for prefix in mirror_prefixes(cfg) {
+        let url = format!("{prefix}{direct}");
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+
+    let attempts = urls.len();
+    let mut last_err = String::new();
+    for (index, url) in urls.iter().enumerate() {
+        let _ = fs::remove_file(&dest);
+        match download_once(url, &dest, info.asset_size, &mut progress) {
+            Ok(()) => {
+                if index > 0 {
+                    logger::info(format!("更新包已通过加速链路下载：{url}"));
+                }
+                return Ok(dest);
+            }
+            Err(e) => {
+                logger::warn(format!(
+                    "更新包下载链路失败（{}/{}）：{e}",
+                    index + 1,
+                    attempts
+                ));
+                last_err = e;
+            }
+        }
+    }
+    let _ = fs::remove_file(&dest);
+    Err(format!(
+        "更新包下载失败（已尝试直连与 {} 个加速链路）：{last_err}",
+        attempts.saturating_sub(1)
+    ))
+}
+
+fn download_once(
+    url: &str,
+    dest: &Path,
+    expected: u64,
+    progress: &mut impl FnMut(u64, u64),
+) -> Result<(), String> {
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(60))
+        .timeout_connect(DOWNLOAD_CONNECT_TIMEOUT)
+        .timeout_read(DOWNLOAD_READ_TIMEOUT)
         .user_agent(&format!("JSgithub/{}", config::APP_VERSION))
         .build();
+
     let resp = agent
         .get(url)
         .call()
-        .map_err(|e| format!("下载更新失败：{e}"))?;
+        .map_err(|e| format!("连接失败：{e}"))?;
     let total = resp
         .header("Content-Length")
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(info.asset_size);
+        .unwrap_or(expected);
+    progress(0, total);
+
     let mut reader = resp.into_reader();
-    let mut file = fs::File::create(&dest).map_err(|e| format!("创建更新文件失败：{e}"))?;
+    let mut file = fs::File::create(dest).map_err(|e| format!("创建临时文件失败：{e}"))?;
     let mut buf = [0u8; 64 * 1024];
     let mut done = 0u64;
     let mut last_report = 0u64;
     loop {
         let n = reader
             .read(&mut buf)
-            .map_err(|e| format!("下载更新中断：{e}"))?;
+            .map_err(|e| format!("下载中断：{e}"))?;
         if n == 0 {
             break;
         }
@@ -234,26 +335,45 @@ pub fn download_asset(
         }
     }
     file.sync_all()
-        .map_err(|e| format!("保存更新文件失败：{e}"))?;
+        .map_err(|e| format!("刷新更新文件失败：{e}"))?;
     drop(file);
 
     if done < 1024 * 1024 {
-        let _ = fs::remove_file(&dest);
-        return Err(format!("更新文件过小（{done} 字节），已拒绝安装"));
+        return Err(format!("下载文件仅 {done} 字节，已拒绝安装"));
+    }
+    if expected > 0 && done != expected {
+        return Err(format!(
+            "下载大小不一致（期望 {expected} 字节，实际 {done} 字节）"
+        ));
     }
     let mut head = [0u8; 2];
-    let mut f = fs::File::open(&dest).map_err(|e| format!("校验更新文件失败：{e}"))?;
+    let mut f = fs::File::open(dest).map_err(|e| format!("校验更新文件失败：{e}"))?;
     f.read_exact(&mut head)
         .map_err(|e| format!("校验更新文件失败：{e}"))?;
     if &head != b"MZ" {
-        let _ = fs::remove_file(&dest);
         return Err("下载内容不是有效的 Windows 程序，已拒绝安装".to_string());
     }
-
-    Ok(dest)
+    Ok(())
 }
 
-/// 生成并启动替换脚本：等待当前进程退出 → 覆盖 exe → 重启新版本
+fn mirror_prefixes(cfg: &config::AppConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    push_prefix(&mut out, "https://gh-proxy.com/");
+    push_prefix(&mut out, &cfg.preferred_mirror);
+    for mirror in cfg.all_mirrors() {
+        push_prefix(&mut out, &mirror);
+    }
+    out
+}
+
+fn push_prefix(out: &mut Vec<String>, prefix: &str) {
+    let normalized = download::normalize_prefix(prefix);
+    if normalized.starts_with("https://") && !out.contains(&normalized) {
+        out.push(normalized);
+    }
+}
+
+/// 生成并启动替换脚本：等待当前进程退出 → 替换 exe → 启动新版本
 pub fn launch_installer(downloaded: &Path) -> Result<(), String> {
     if !downloaded.is_file() {
         return Err("更新文件不存在".to_string());
@@ -287,7 +407,7 @@ pub fn launch_installer(downloaded: &Path) -> Result<(), String> {
          start \"\" \"{dst}\"\r\n\
          del /F /Q \"%~f0\" >NUL 2>&1\r\n"
     );
-    fs::write(&script, body).map_err(|e| format!("创建更新脚本失败：{e}"))?;
+    fs::write(&script, body).map_err(|e| format!("生成更新脚本失败：{e}"))?;
 
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -325,5 +445,32 @@ mod tests {
         assert_eq!(version_parts("v1.2.3"), vec![1, 2, 3]);
         assert_eq!(version_parts("1.2.3.4"), vec![1, 2, 3, 4]);
         assert_eq!(version_parts(""), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn test_mirror_prefixes_known_good_first() {
+        let cfg = config::AppConfig::default();
+        let prefixes = mirror_prefixes(&cfg);
+        assert_eq!(prefixes.first().map(String::as_str), Some("https://gh-proxy.com/"));
+        assert!(prefixes
+            .iter()
+            .all(|p| p.starts_with("https://") && p.ends_with('/')));
+    }
+
+    #[test]
+    fn test_parse_release_asset() {
+        let json = r#"{
+            "tag_name": "v1.0.0.2",
+            "body": "notes",
+            "html_url": "https://github.com/linglochen/JSgithub/releases/tag/v1.0.0.2",
+            "assets": [
+                {"name": "JSgithub.exe", "browser_download_url": "https://github.com/linglochen/JSgithub/releases/download/v1.0.0.2/JSgithub.exe", "size": 12345678}
+            ],
+            "published_at": "2026-12-05T00:00:00Z"
+        }"#;
+        let info = parse_release(json).unwrap().unwrap();
+        assert_eq!(info.latest, "1.0.0.2");
+        assert_eq!(info.asset_name.as_deref(), Some("JSgithub.exe"));
+        assert_eq!(info.asset_size, 12345678);
     }
 }

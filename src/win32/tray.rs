@@ -303,7 +303,7 @@ pub fn start(tx: Sender<TrayCommand>, title: String) {
 
         let mut nid = new_nid(hwnd);
         nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.h_icon = LoadIconW(hinst, 1usize as *const u16);
+        nid.h_icon = LoadIconW(hinst, std::ptr::dangling::<u16>());
         copy_wide_buf(&mut nid.sz_tip, &title);
         Shell_NotifyIconW(NIM_ADD, &nid);
 

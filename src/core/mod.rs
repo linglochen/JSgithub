@@ -3,6 +3,7 @@ pub mod download;
 pub mod fileio;
 pub mod git_accel;
 pub mod hosts;
+pub mod link_watch;
 pub mod logger;
 pub mod network;
 pub mod proxy;

@@ -100,6 +100,20 @@
 - **影响面**：程序名称、发布产物名、更新入口、设置页与状态栏布局。
 - **回归验证**：`cargo check --offline` 0 错误 0 警告；`cargo test --offline` 7/7 通过（新增 2 个版本比较测试）；`cargo build --release --offline` 构建成功；已发布 `v1.0.0.1` Release，实机状态栏「检查更新」返回“已是最新版本 v1.0.0.1”，Release 资产下载 SHA256 与本地构建一致。
 
+## [2026-12-06] 变更 10：实时链路守护、自动切换与更新链路回退
+- **变更类型**：新增功能 / 稳定性增强
+- **触发原因**：用户要求默认开启实时通断探测，链路超时后自动切换可用链路，探测间隔可毫秒级配置且不影响机器性能；同时让自动更新走可用链路，规避更新失败。
+- **改了什么**：
+  - 新增 `src/core/link_watch.rs`：低优先级后台线程；核心域名（`github.com`、`api.github.com`、`codeload.github.com`、`raw.githubusercontent.com`、`objects.githubusercontent.com`、`github.githubassets.com`、`gist.github.com`）每轮必测，其余域名每次最多轮转 8 个；严格 TLS 开启时 `github.com` / `api.github.com` 额外做 TLS 握手识别假连通；失败后从内置官方 IP 与本地候选中 6 并发选优、校验，合并当前映射后原子重写 hosts 并刷新 DNS；未找到备选或写入失败进入 30 秒冷却；普通权限只提示一次，不反复刷状态栏。
+  - `src/core/hosts.rs`：新增 `active_accel_map()`、`accel_pairs_in_order()` 与 hosts 写锁，自动切换与一键加速/还原串行化，同域名以 hosts 中首个映射为准。
+  - `src/core/config.rs`：新增 `link_watch_enabled`（默认 `true`）、`link_watch_interval_ms`（默认 `1000`，范围 100~10000）、`link_watch_timeout_ms`（默认 `1000`，范围 100~5000），旧配置缺字段自动补默认值。
+  - `src/core/service.rs` + `src/main.rs`：新增 `LinkFailover` / `LinkWatchNotice` 事件，事件泵同步状态栏、候选表与生效映射；设置保存即时生效；启动守护线程，退出时停止。
+  - `src/core/update.rs`：检查更新改为直连优先，失败后依次尝试 `gh-proxy.com`、首选镜像与最多 5 条镜像；镜像返回 404 视为链路异常继续回退；exe 下载同样直连 + 多镜像轮询，保留大小与 `MZ` 校验。
+  - `ui/window.slint`：偏好设置新增「实时链路守护」卡片（开关、探测间隔、超时），超时默认值同步为 1000ms。
+  - 版本：Cargo 包版本 `1.1.0`，exe 文件/产品版本与界面显示统一 `1.1.0.1`；README、PRD 补充实时守护、更新回退与字段规范；重新生成设置页与关于页截图；顺手修复 5 处既有 clippy 告警。
+- **影响面**：后台网络探测与 hosts 自动写入、设置页新增卡片、更新检查/下载链路、版本号与发布产物。
+- **回归验证**：`cargo check` 0 错误；`cargo test` 14/14 通过（新增旧配置默认值、范围钳制、候选收集、核心域名轮转 4 项测试）；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo build --release --locked` 成功；PE `FileVersion/ProductVersion = 1.1.0.1`，产物 `13,190,144` 字节，SHA256 `561CED168F882359899D28C52CCD846F1A7A23145666B4A6E1D435FF3ED6A2CF`；设置页/关于页截图经 Slint 预览程序实拍核对。受当前会话非管理员权限限制，真实 hosts 自动改写切换需提权后实测。
+
 ---
 
 ## 二、坑点档案

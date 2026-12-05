@@ -79,12 +79,7 @@ pub fn find_git() -> Option<PathBuf> {
             .ok()
             .map(|p| Path::new(&p).join(r"scoop\shims\git.exe")),
     ];
-    for c in candidates.into_iter().flatten() {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    None
+    candidates.into_iter().flatten().find(|c| c.is_file())
 }
 
 /// 带超时控制执行 git 命令（超时自动强制杀整棵进程树防 git-remote-https 悬挂）

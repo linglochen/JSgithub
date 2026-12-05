@@ -123,7 +123,7 @@ pub fn apply_icon_from_exe_resource() -> bool {
         if inst == 0 {
             return false;
         }
-        let res_id = 1usize as *const u16;
+        let res_id = std::ptr::dangling::<u16>();
         let big = LoadIconW(inst, res_id);
         let small = LoadIconW(inst, res_id);
         if big == 0 && small == 0 {

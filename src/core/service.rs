@@ -49,6 +49,18 @@ pub enum ServiceEvent {
     UpdateDownloadDone {
         result: Result<std::path::PathBuf, String>,
     },
+    /// 实时链路守护成功切换了一条域名映射
+    LinkFailover {
+        domain: String,
+        from: String,
+        to: String,
+        latency_ms: u32,
+    },
+    /// 实时链路守护提示（level: 1=警告 2=错误）
+    LinkWatchNotice {
+        level: i32,
+        message: String,
+    },
 }
 
 fn send_progress(tx: &Sender<ServiceEvent>, text: impl Into<String>, done: usize, total: usize) {

@@ -12,6 +12,7 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -297,10 +298,7 @@ pub fn remove_accel_sections_bytes(raw: &[u8]) -> Vec<u8> {
     let end_pat = END_MARKER.as_bytes();
     let mut buf = raw.to_vec();
 
-    loop {
-        let Some(start) = find_subslice(&buf, start_pat) else {
-            break;
-        };
+    while let Some(start) = find_subslice(&buf, start_pat) {
         let search_from = start + start_pat.len();
         if let Some(rel_end) = find_subslice(&buf[search_from..], end_pat) {
             let mut end = search_from + rel_end + end_pat.len();
@@ -343,19 +341,38 @@ pub fn count_accel_entries() -> usize {
     active_accel_pairs().len()
 }
 
+/// hosts 写锁：实时守护与一键加速/还原串行化，避免并发覆盖
+fn hosts_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 当前 hosts 加速段的 domain -> ip 映射（同域名按写入顺序只保留首个）
+pub fn active_accel_map() -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (ip, domain) in accel_pairs_in_order() {
+        map.entry(domain).or_insert(ip);
+    }
+    map
+}
+
 /// 读取当前系统 hosts 加速段中正在生效的 (ip, domain) 集合
 pub fn active_accel_pairs() -> HashSet<(String, String)> {
-    let mut set = HashSet::new();
+    accel_pairs_in_order().into_iter().collect()
+}
+
+fn accel_pairs_in_order() -> Vec<(String, String)> {
+    let mut out = Vec::new();
     let Ok(raw) = read_hosts_bytes() else {
-        return set;
+        return out;
     };
     let text = String::from_utf8_lossy(&raw);
     let Some(s) = text.find(START_MARKER) else {
-        return set;
+        return out;
     };
     let rest = &text[s + START_MARKER.len()..];
     let Some(e) = rest.find(END_MARKER) else {
-        return set;
+        return out;
     };
     for line in rest[..e].lines() {
         let t = line.trim();
@@ -365,11 +382,11 @@ pub fn active_accel_pairs() -> HashSet<(String, String)> {
         let mut parts = t.split_whitespace();
         if let (Some(ip), Some(dom)) = (parts.next(), parts.next()) {
             if looks_like_ip(ip) {
-                set.insert((ip.to_string(), dom.to_ascii_lowercase()));
+                out.push((ip.to_string(), dom.to_ascii_lowercase()));
             }
         }
     }
-    set
+    out
 }
 
 pub fn hosts_is_readonly() -> bool {
@@ -407,6 +424,9 @@ pub fn ensure_backup() -> Result<String, String> {
 pub fn write_accel_section(
     best: &BTreeMap<String, String>,
 ) -> Result<WriteReport, fileio::SafeWriteError> {
+    let _guard = hosts_write_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let raw = fs::read(HOSTS_PATH)
         .map_err(|e| fileio::SafeWriteError::Io(format!("读取 hosts 失败：{e}")))?;
     let mut original = remove_accel_sections_bytes(&raw);
@@ -497,6 +517,9 @@ pub fn verify_accel_section(best: &BTreeMap<String, String>) -> Vec<String> {
 }
 
 pub fn restore_from_backup() -> Result<String, String> {
+    let _guard = hosts_write_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let backup = Path::new(BACKUP_PATH);
     if backup.exists() {
         let raw = fs::read(backup).map_err(|e| format!("读取备份失败：{e}"))?;

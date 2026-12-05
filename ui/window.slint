@@ -569,7 +569,7 @@ export component MainWindow inherits Window {
 
     // --- 窗口与导航状态 ---
     in property <string> win-title: "JSgithub · GitHub 加速器";
-    in property <string> app-version: "1.0.0.1";
+    in property <string> app-version: "1.1.0.1";
     in property <string> theme-label: "主题: 自动";
     in property <int> theme-mode: 0; // 0=自动 1=浅色 2=深色
     in property <bool> is-admin: false;
@@ -682,6 +682,9 @@ export component MainWindow inherits Window {
     in-out property <bool> cfg-keep-on-exit: true;
     in-out property <bool> cfg-min-to-tray: true;
     in-out property <bool> cfg-auto-fallback-git: true;
+    in-out property <bool> cfg-link-watch: true;
+    in-out property <string> cfg-link-interval-str: "1000";
+    in-out property <string> cfg-link-timeout-str: "1000";
     in-out property <string> cfg-timeout-str: "2.0";
     in-out property <string> cfg-interval-str: "6";
     in-out property <string> cfg-custom-mirrors: "";
@@ -1716,6 +1719,28 @@ export component MainWindow inherits Window {
                                     SettingToggleRow { title: "HTTPS 首字节精确选优"; checked <=> root.cfg-probe-https; }
                                     HRule {}
                                     SettingToggleRow { title: "Hosts 受限自动降级 Git 镜像"; checked <=> root.cfg-auto-fallback-git; }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 16px; spacing: 4px;
+                                    Text { text: "实时链路守护"; font-size: 12.5px; font-weight: 700; color: Theme.accent; }
+                                    SettingToggleRow { title: "实时探测通断并自动切换可用链路"; checked <=> root.cfg-link-watch; }
+                                    HRule {}
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 10px;
+                                        Text { text: "探测间隔(毫秒)"; font-size: 12.5px; color: Theme.text; vertical-alignment: center; }
+                                        LqTextField { width: 76px; placeholder: "1000"; text <=> root.cfg-link-interval-str; }
+                                        Text { text: "超时(毫秒)"; font-size: 12.5px; color: Theme.text; vertical-alignment: center; }
+                                        LqTextField { width: 76px; placeholder: "1000"; text <=> root.cfg-link-timeout-str; }
+                                    }
+                                    Text {
+                                        text: "低优先级后台探测，仅在 hosts 加速生效时运行；自动切换需管理员权限。";
+                                        font-size: 11.5px; color: Theme.dim; wrap: word-wrap;
+                                    }
                                 }
                             }
 

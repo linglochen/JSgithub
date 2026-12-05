@@ -7,7 +7,7 @@ mod win32;
 
 use crate::core::config::{self, AppConfig};
 use crate::core::service::{self, ServiceEvent};
-use crate::core::{download, hosts, logger, network, update};
+use crate::core::{download, hosts, link_watch, logger, network, update};
 use crate::state::{AppState, ThemeMode};
 use crate::win32::admin::{self, SingleInstanceGuard};
 use crate::win32::tray::{self, TrayCommand};
@@ -59,7 +59,7 @@ fn format_four_ver(v: &str) -> String {
         [a, b] => format!("{a}.{b}.0.0"),
         [a, b, c] => format!("{a}.{b}.{c}.0"),
         [a, b, c, d, ..] => format!("{a}.{b}.{c}.{d}"),
-        _ => "1.0.0.1".to_string(),
+        _ => "1.1.0.1".to_string(),
     }
 }
 
@@ -243,6 +243,9 @@ fn sync_settings_to_ui(ui: &MainWindow, cfg: &AppConfig) {
     ui.set_cfg_keep_on_exit(cfg.keep_accel_on_exit);
     ui.set_cfg_min_to_tray(cfg.minimize_to_tray);
     ui.set_cfg_auto_fallback_git(cfg.auto_fallback_git_mirror);
+    ui.set_cfg_link_watch(cfg.link_watch_enabled);
+    ui.set_cfg_link_interval_str(SharedString::from(cfg.link_watch_interval_ms.to_string()));
+    ui.set_cfg_link_timeout_str(SharedString::from(cfg.link_watch_timeout_ms.to_string()));
     ui.set_cfg_timeout_str(SharedString::from(format!("{:.1}", cfg.test_timeout_secs)));
     ui.set_cfg_interval_str(SharedString::from(cfg.refresh_interval_hours.to_string()));
     ui.set_cfg_custom_mirrors(SharedString::from(cfg.custom_mirrors.join(" ")));
@@ -291,7 +294,7 @@ fn spawn_update_check(
     tx: &Sender<ServiceEvent>,
     manual: bool,
 ) {
-    {
+    let cfg = {
         let mut s = state.lock().unwrap();
         if s.update_checking || s.update_downloading {
             if manual {
@@ -301,14 +304,15 @@ fn spawn_update_check(
             return;
         }
         s.update_checking = true;
-    }
+        s.config.clone()
+    };
     if manual {
         ui.set_status_is_error(false);
         ui.set_status_bar_text(SharedString::from("正在检查 GitHub 最新版本…"));
     }
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let result = update::check_latest();
+        let result = update::check_latest(&cfg);
         let _ = tx.send(ServiceEvent::UpdateCheckDone { manual, result });
     });
 }
@@ -319,20 +323,21 @@ fn spawn_update_download(
     tx: &Sender<ServiceEvent>,
     info: update::UpdateInfo,
 ) {
-    {
+    let cfg = {
         let mut s = state.lock().unwrap();
         if s.update_downloading {
             return;
         }
         s.update_downloading = true;
-    }
+        s.config.clone()
+    };
     ui.set_update_busy(true);
     ui.set_update_error(false);
     ui.set_update_status(SharedString::from("正在下载更新…"));
     let tx_progress = tx.clone();
     let tx_done = tx.clone();
     std::thread::spawn(move || {
-        let result = update::download_asset(&info, |done, total| {
+        let result = update::download_asset(&info, &cfg, |done, total| {
             let _ = tx_progress.send(ServiceEvent::UpdateProgress { done, total });
         });
         let _ = tx_done.send(ServiceEvent::UpdateDownloadDone { result });
@@ -484,6 +489,7 @@ fn perform_clean_exit(
         )
     };
     let _ = config::save_config(&cfg);
+    link_watch::stop();
     if !keep_on_exit && hosts_on && is_adm {
         logger::info("按设置退出前自动还原系统 hosts");
         let _ = hosts::restore_from_backup();
@@ -1340,6 +1346,24 @@ fn main() {
                     return;
                 }
             };
+            let link_interval = match ui.get_cfg_link_interval_str().trim().parse::<u32>() {
+                Ok(v) if (100..=10_000).contains(&v) => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from(
+                        "实时探测间隔须在 100 ~ 10000 毫秒之间",
+                    ));
+                    return;
+                }
+            };
+            let link_timeout = match ui.get_cfg_link_timeout_str().trim().parse::<u32>() {
+                Ok(v) if (100..=5_000).contains(&v) => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from(
+                        "实时探测超时须在 100 ~ 5000 毫秒之间",
+                    ));
+                    return;
+                }
+            };
             let raw_mirrors = ui.get_cfg_custom_mirrors().to_string();
             let mut custom_mirrors = Vec::new();
             for token in raw_mirrors.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
@@ -1365,6 +1389,9 @@ fn main() {
                 s.config.keep_accel_on_exit = ui.get_cfg_keep_on_exit();
                 s.config.minimize_to_tray = ui.get_cfg_min_to_tray();
                 s.config.auto_fallback_git_mirror = ui.get_cfg_auto_fallback_git();
+                s.config.link_watch_enabled = ui.get_cfg_link_watch();
+                s.config.link_watch_interval_ms = link_interval;
+                s.config.link_watch_timeout_ms = link_timeout;
                 s.config.test_timeout_secs = timeout;
                 s.config.refresh_interval_hours = interval;
                 s.config.custom_mirrors = custom_mirrors;
@@ -1745,6 +1772,36 @@ fn main() {
                                 }
                             }
                         }
+                        ServiceEvent::LinkFailover {
+                            domain,
+                            from,
+                            to,
+                            latency_ms,
+                        } => {
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.active_hosts_pairs = hosts::active_accel_pairs();
+                                s.rebuild_visible_rows();
+                            }
+                            sync_table_to_ui(&ui, &state);
+                            sync_engines_to_ui(&ui, &state);
+                            ui.set_status_is_error(false);
+                            ui.set_status_bar_text(SharedString::from(format!(
+                                "链路已自动切换：{domain} {from} → {to}（{latency_ms} ms）"
+                            )));
+                            logger::info(format!(
+                                "实时链路切换完成：{domain} {from} -> {to}（{latency_ms} ms）"
+                            ));
+                        }
+                        ServiceEvent::LinkWatchNotice { level, message } => {
+                            ui.set_status_is_error(level >= 2);
+                            ui.set_status_bar_text(SharedString::from(&message));
+                            if level >= 2 {
+                                logger::warn(format!("实时链路守护：{message}"));
+                            } else {
+                                logger::info(format!("实时链路守护：{message}"));
+                            }
+                        }
                         ServiceEvent::UpdateProgress { done, total } => {
                             ui.set_update_status(SharedString::from(update_progress_text(
                                 done, total,
@@ -1891,7 +1948,7 @@ fn main() {
                     s.config.update_check_interval_hours > 0
                         && !s.update_checking
                         && !s.update_downloading
-                        && s.last_update_check_at.map_or(true, |t| {
+                        && s.last_update_check_at.is_none_or(|t| {
                             t.elapsed().as_secs()
                                 >= s.config.update_check_interval_hours as u64 * 3600
                         })
@@ -1949,6 +2006,24 @@ fn main() {
             },
         );
         std::mem::forget(once);
+    }
+
+    // --- 实时链路守护线程 ---
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        link_watch::spawn(tx, move || {
+            let s = state.lock().unwrap();
+            link_watch::WatchInput {
+                enabled: s.config.link_watch_enabled,
+                interval_ms: s.config.link_watch_interval_ms as u64,
+                timeout_ms: s.config.link_watch_timeout_ms as u64,
+                strict_tls: s.config.strict_tls_verify,
+                tls_fallback: s.config.tls_failure_fallback,
+                is_admin: s.is_admin,
+                candidates: s.raw_pairs.clone(),
+            }
+        });
     }
 
     // --- 每次启动自动检查一次 GitHub 更新 ---

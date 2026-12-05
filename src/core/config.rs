@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const APP_VERSION: &str = "1.0.0.1";
+pub const APP_VERSION: &str = "1.1.0.1";
 pub const APP_TITLE: &str = "JSgithub · GitHub 加速器";
 
 pub const DEFAULT_REMOTE_SOURCES: &[&str] = &[
@@ -43,6 +43,12 @@ pub struct AppConfig {
     pub update_check_interval_hours: u32,
     /// 定时自动刷新间隔（小时，0=关闭）
     pub refresh_interval_hours: u32,
+    /// 实时链路守护：后台探测当前 hosts 映射，超时自动切换可用 IP
+    pub link_watch_enabled: bool,
+    /// 实时链路探测间隔（毫秒，100~10000）
+    pub link_watch_interval_ms: u32,
+    /// 实时链路单次探测超时（毫秒，100~5000）
+    pub link_watch_timeout_ms: u32,
     /// 单次 TCP 443 测速超时（秒）
     pub test_timeout_secs: f64,
     /// 是否对核心域名启用严格 TLS 证书校验
@@ -84,6 +90,9 @@ impl Default for AppConfig {
             auto_check_update_on_start: true,
             update_check_interval_hours: 24,
             refresh_interval_hours: 6,
+            link_watch_enabled: true,
+            link_watch_interval_ms: 1000,
+            link_watch_timeout_ms: 1000,
             test_timeout_secs: 2.0,
             strict_tls_verify: true,
             tls_failure_fallback: true,
@@ -112,6 +121,8 @@ impl AppConfig {
         self.test_timeout_secs = self.test_timeout_secs.clamp(0.5, 10.0);
         self.update_check_interval_hours = self.update_check_interval_hours.min(168);
         self.refresh_interval_hours = self.refresh_interval_hours.min(168);
+        self.link_watch_interval_ms = self.link_watch_interval_ms.clamp(100, 10_000);
+        self.link_watch_timeout_ms = self.link_watch_timeout_ms.clamp(100, 5_000);
         self.tls_candidate_limit = self.tls_candidate_limit.clamp(1, 10);
         self.selection_https_max_candidates = self.selection_https_max_candidates.clamp(1, 6);
         self.selection_https_timeout = self.selection_https_timeout.clamp(1.0, 15.0);
@@ -237,4 +248,30 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
     fileio::safe_write_bytes(&config_path(), json.as_bytes(), true)
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_config_without_link_watch_fields_uses_defaults() {
+        let cfg: AppConfig =
+            serde_json::from_str(r#"{"test_timeout_secs":2.0}"#).expect("解析旧配置失败");
+        assert!(cfg.link_watch_enabled);
+        assert_eq!(cfg.link_watch_interval_ms, 1000);
+        assert_eq!(cfg.link_watch_timeout_ms, 1000);
+    }
+
+    #[test]
+    fn sanitize_clamps_link_watch_ranges() {
+        let mut cfg = AppConfig {
+            link_watch_interval_ms: 1,
+            link_watch_timeout_ms: 99_999,
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.link_watch_interval_ms, 100);
+        assert_eq!(cfg.link_watch_timeout_ms, 5_000);
+    }
 }
