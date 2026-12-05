@@ -35,7 +35,7 @@
 
 > 程序退出默认保留已写入的 hosts 加速，可在「偏好设置 → 运行与托盘」中关闭。
 > 首次写入前会备份原 hosts 到 `C:\Windows\System32\drivers\etc\hosts.github_backup`。
-> 自动切换 hosts 需要管理员权限；普通权限运行时守护仍会探测，但只提示、不改写 hosts。
+> 自动切换 hosts 需要管理员权限；普通权限运行时守护只提示一次，不探测、不改写 hosts。
 
 ---
 
