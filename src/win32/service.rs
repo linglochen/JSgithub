@@ -194,7 +194,13 @@ impl Drop for Sc {
 }
 
 fn open_scm(extra: u32) -> Result<Scm, String> {
-    let h = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT | extra) };
+    let h = unsafe {
+        OpenSCManagerW(
+            std::ptr::null(),
+            std::ptr::null(),
+            SC_MANAGER_CONNECT | extra,
+        )
+    };
     if h == 0 {
         return Err(format!(
             "打开服务管理器失败（Win32 {}），请以管理员身份运行",
@@ -358,10 +364,7 @@ fn start_service(sc: isize) -> Result<(), String> {
 /// 停止并删除服务。服务不存在视为成功。
 pub fn uninstall() -> Result<String, String> {
     let scm = open_scm(0)?;
-    let sc = match open_service(
-        scm.0,
-        SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE,
-    ) {
+    let sc = match open_service(scm.0, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE) {
         Ok(sc) => sc,
         Err(ERROR_SERVICE_DOES_NOT_EXIST) => {
             return Ok("服务未安装，无需删除".to_string());

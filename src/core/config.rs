@@ -294,8 +294,7 @@ pub fn save_config_at(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     cloned.sanitize();
     let json = serde_json::to_string_pretty(&cloned).map_err(|e| e.to_string())?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("创建配置目录失败：{e}"))?;
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
     }
     fileio::safe_write_bytes(path, json.as_bytes(), true)
         .map(|_| ())

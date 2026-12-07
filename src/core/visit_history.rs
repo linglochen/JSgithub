@@ -64,7 +64,10 @@ const FIREFOX_ROAMING: &[(&str, &str)] = &[
     ("Zen Browser", r"zen"),
     ("Floorp", r"Floorp"),
     ("Mullvad Browser", r"Mullvad\Mullvad Browser"),
-    ("Tor Browser", r"Tor Browser\Browser\TorBrowser\Data\Browser"),
+    (
+        "Tor Browser",
+        r"Tor Browser\Browser\TorBrowser\Data\Browser",
+    ),
 ];
 
 /// 不参与通用探测的顶层目录，避免扫描系统缓存/包目录。
@@ -128,7 +131,8 @@ fn load_saved() -> Vec<VisitEntry> {
 
 fn save_saved(entries: &[VisitEntry]) -> Result<(), String> {
     let path = history_file();
-    let json = serde_json::to_vec_pretty(entries).map_err(|e| format!("序列化访问记录失败：{e}"))?;
+    let json =
+        serde_json::to_vec_pretty(entries).map_err(|e| format!("序列化访问记录失败：{e}"))?;
     fileio::safe_write_bytes(&path, &json, true)
         .map(|_| ())
         .map_err(|e| format!("写入访问记录失败：{e}"))
@@ -239,16 +243,13 @@ fn collect_files_named(dir: &Path, name: &str, depth: usize, out: &mut Vec<PathB
         if !path.is_dir() {
             continue;
         }
-        let skip = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| {
-                s.eq_ignore_ascii_case("Cache")
-                    || s.eq_ignore_ascii_case("Code Cache")
-                    || s.eq_ignore_ascii_case("GPUCache")
-                    || s.eq_ignore_ascii_case("Service Worker")
-                    || s.eq_ignore_ascii_case("Crashpad")
-            });
+        let skip = path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+            s.eq_ignore_ascii_case("Cache")
+                || s.eq_ignore_ascii_case("Code Cache")
+                || s.eq_ignore_ascii_case("GPUCache")
+                || s.eq_ignore_ascii_case("Service Worker")
+                || s.eq_ignore_ascii_case("Crashpad")
+        });
         if !skip {
             collect_files_named(&path, name, depth - 1, out);
         }
@@ -391,12 +392,7 @@ fn discover_chromium_roots(known: &[(String, PathBuf)]) -> Vec<(String, PathBuf)
     out
 }
 
-fn collect_chromium_candidates(
-    dir: &Path,
-    depth: usize,
-    max_depth: usize,
-    out: &mut Vec<PathBuf>,
-) {
+fn collect_chromium_candidates(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
     if looks_like_chromium_root(dir) {
         out.push(dir.to_path_buf());
         return;
@@ -669,10 +665,7 @@ pub fn refresh() -> VisitRefresh {
             )
         }
     } else {
-        let last = entries
-            .first()
-            .map(|e| e.time.as_str())
-            .unwrap_or("—");
+        let last = entries.first().map(|e| e.time.as_str()).unwrap_or("—");
         format!(
             "共 {} 条 · {} 个浏览器 · 最近 {}",
             entries.len(),
@@ -728,7 +721,9 @@ mod tests {
     #[test]
     fn browser_names_cover_common_vendors() {
         assert_eq!(
-            friendly_chromium_name(Path::new(r"C:\Users\a\AppData\Local\Microsoft\Edge\User Data")),
+            friendly_chromium_name(Path::new(
+                r"C:\Users\a\AppData\Local\Microsoft\Edge\User Data"
+            )),
             "Edge"
         );
         assert_eq!(
@@ -736,7 +731,9 @@ mod tests {
             "360安全浏览器"
         );
         assert_eq!(
-            friendly_chromium_name(Path::new(r"C:\Users\a\AppData\Local\Opera Software\Opera Stable")),
+            friendly_chromium_name(Path::new(
+                r"C:\Users\a\AppData\Local\Opera Software\Opera Stable"
+            )),
             "Opera"
         );
         assert_eq!(

@@ -7,7 +7,9 @@ mod win32;
 
 use crate::core::config::{self, AppConfig};
 use crate::core::service::{self, ServiceEvent};
-use crate::core::{download, fileio, git_accel, hosts, link_watch, logger, network, proxy, update, visit_history};
+use crate::core::{
+    download, fileio, git_accel, hosts, link_watch, logger, network, proxy, update, visit_history,
+};
 use crate::state::{AppState, ThemeMode};
 use crate::win32::admin::{self, SingleInstanceGuard};
 use crate::win32::tray::{self, TrayCommand};
@@ -646,7 +648,11 @@ fn apply_service_setting(
         if removed.is_ok() {
             let _ = set_service_flag(state, false);
             let data_dir = config::data_dir();
-            for name in ["service.log", "service_status.json", "service_boot_error.log"] {
+            for name in [
+                "service.log",
+                "service_status.json",
+                "service_boot_error.log",
+            ] {
                 let _ = fileio::force_remove_file(&data_dir.join(name));
             }
         }
@@ -717,7 +723,9 @@ fn run_uninstall_cleanup() -> Vec<String> {
         let _ = std::fs::remove_dir_all(config::program_data_dir());
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let portable_dir = std::path::PathBuf::from(local).join("LanQiao").join("JSgithub");
+        let portable_dir = std::path::PathBuf::from(local)
+            .join("LanQiao")
+            .join("JSgithub");
         if portable_dir != data_dir {
             let _ = std::fs::remove_dir_all(portable_dir);
         }
@@ -973,7 +981,9 @@ fn main() {
             let _ = visit_history::clear();
             if let Some(ui) = ui_w.upgrade() {
                 ui.set_visit_rows(ModelRc::new(VecModel::from(Vec::<VisitRow>::new())));
-                ui.set_visit_summary(SharedString::from("已清空本机访问记录缓存（浏览器历史不受影响）"));
+                ui.set_visit_summary(SharedString::from(
+                    "已清空本机访问记录缓存（浏览器历史不受影响）",
+                ));
             }
         });
     }
@@ -1736,18 +1746,14 @@ fn main() {
             let link_interval = match ui.get_cfg_link_interval_str().trim().parse::<u32>() {
                 Ok(v) if (100..=10_000).contains(&v) => v,
                 _ => {
-                    ui.set_cfg_error(SharedString::from(
-                        "实时探测间隔须在 100 ~ 10000 毫秒之间",
-                    ));
+                    ui.set_cfg_error(SharedString::from("实时探测间隔须在 100 ~ 10000 毫秒之间"));
                     return;
                 }
             };
             let link_timeout = match ui.get_cfg_link_timeout_str().trim().parse::<u32>() {
                 Ok(v) if (100..=5_000).contains(&v) => v,
                 _ => {
-                    ui.set_cfg_error(SharedString::from(
-                        "实时探测超时须在 100 ~ 5000 毫秒之间",
-                    ));
+                    ui.set_cfg_error(SharedString::from("实时探测超时须在 100 ~ 5000 毫秒之间"));
                     return;
                 }
             };
@@ -2205,14 +2211,10 @@ fn main() {
                                         reason.clone().unwrap_or_else(|| "超时".to_string())
                                     ),
                                 };
-                                let now = chrono::Local::now()
-                                    .format("%Y-%m-%d %H:%M:%S")
-                                    .to_string();
-                                if let Some(link) = s
-                                    .connectivity
-                                    .links
-                                    .iter_mut()
-                                    .find(|l| l.domain == domain)
+                                let now =
+                                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+                                if let Some(link) =
+                                    s.connectivity.links.iter_mut().find(|l| l.domain == domain)
                                 {
                                     link.ok = speed_kbps.is_some();
                                     link.detail = detail;

@@ -945,9 +945,7 @@ pub fn run_connectivity_test() -> ConnectivityReport {
         "github.githubassets.com",
     ];
 
-    let now = chrono::Local::now()
-        .format("%Y-%m-%d %H:%M:%S")
-        .to_string();
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let pinfo = proxy::detect_and_verify();
     let proxy_detail = pinfo.describe();
 
@@ -990,10 +988,7 @@ pub fn run_connectivity_test() -> ConnectivityReport {
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
 
     let detail_of = |domain: &str| {

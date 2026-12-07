@@ -488,9 +488,7 @@ pub fn ensure_backup() -> Result<String, String> {
 pub fn write_accel_section(
     best: &BTreeMap<String, String>,
 ) -> Result<WriteReport, fileio::SafeWriteError> {
-    let _guard = hosts_write_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = hosts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let raw = fs::read(HOSTS_PATH)
         .map_err(|e| fileio::SafeWriteError::Io(format!("读取 hosts 失败：{e}")))?;
     let mut original = remove_accel_sections_bytes(&raw);
@@ -581,9 +579,7 @@ pub fn verify_accel_section(best: &BTreeMap<String, String>) -> Vec<String> {
 }
 
 pub fn restore_from_backup() -> Result<String, String> {
-    let _guard = hosts_write_lock()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+    let _guard = hosts_write_lock().lock().unwrap_or_else(|e| e.into_inner());
     let backup = Path::new(BACKUP_PATH);
     if backup.exists() {
         let raw = fs::read(backup).map_err(|e| format!("读取备份失败：{e}"))?;

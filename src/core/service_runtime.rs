@@ -129,7 +129,9 @@ pub fn run(config_path: PathBuf, candidates_path: PathBuf) -> Result<(), String>
 
 extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     let name = to_wide(SERVICE_NAME_PUBLIC);
-    let handle = unsafe { RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), std::ptr::null_mut()) };
+    let handle = unsafe {
+        RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), std::ptr::null_mut())
+    };
     if handle == 0 {
         return;
     }

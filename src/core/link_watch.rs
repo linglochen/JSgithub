@@ -184,20 +184,13 @@ where
                                     retry_after.insert(domain.clone(), Instant::now());
                                     let msg = format!("自动切换写入 hosts 失败：{e}");
                                     logger::warn(&msg);
-                                    send_notice_throttled(
-                                        &tx,
-                                        &mut last_notice,
-                                        &domain,
-                                        2,
-                                        &msg,
-                                    );
+                                    send_notice_throttled(&tx, &mut last_notice, &domain, 2, &msg);
                                 }
                             }
                         }
                         None => {
                             retry_after.insert(domain.clone(), Instant::now());
-                            let msg =
-                                format!("{domain} 当前链路不可用，暂未找到通过的备选 IP");
+                            let msg = format!("{domain} 当前链路不可用，暂未找到通过的备选 IP");
                             logger::warn(&msg);
                             send_notice_throttled(&tx, &mut last_notice, &domain, 1, &msg);
                         }
@@ -291,9 +284,7 @@ fn select_probe_items(
     let len = secondary.len();
     let start = *rotate % len;
     let take = SECONDARY_PER_CYCLE.min(len);
-    core.extend(
-        (0..take).map(|i| secondary[(start + i) % len].clone()),
-    );
+    core.extend((0..take).map(|i| secondary[(start + i) % len].clone()));
     *rotate = (start + take) % len;
     core
 }
@@ -405,10 +396,7 @@ fn collect_candidates(
 
 fn push_candidate(out: &mut Vec<String>, seen: &mut HashSet<String>, ip: &str, current_ip: &str) {
     let ip = ip.trim();
-    if ip.is_empty()
-        || ip == current_ip
-        || !hosts::is_public_ip(ip)
-        || !seen.insert(ip.to_string())
+    if ip.is_empty() || ip == current_ip || !hosts::is_public_ip(ip) || !seen.insert(ip.to_string())
     {
         return;
     }

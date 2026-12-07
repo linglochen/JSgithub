@@ -127,7 +127,7 @@
   - 图标修复：`winpos.rs` / `tray.rs` 原先用 `LoadIconW(inst, MAKEINTRESOURCE(2))`，读到的是单个图标资源而非图标组，导致窗口与托盘图标为空；改为资源 ID `1`（winresource 写入的 `GROUP_ICON` 名称）。
   - 版本：Cargo 包版本 `1.2.0`，exe 文件/产品版本与界面显示统一 `1.2.0.0`；PRD 增补功能 12 与五链路并发、测试时间验收点；README 增补系统集成、安装卸载、访问记录与三形态发布说明。
 - **影响面**：左侧栏、设置页、诊断页/概览页实测卡片、新增访问记录页；SCM 服务与 HKCU 启动项；hosts/Git 全量还原；MSI/setup 打包；exe 与托盘图标。
-- **回归验证**：`cargo check` 0 错误；`cargo test` 21 项全部通过；`cargo build --release` 成功，`target\release\JSgithub.exe` 15,170,560 B（SHA256 `44ABD64E72DC9E5E81DF128EA6261227ACE8D6D6652698FA9C065669A27999B5`）；MSI 7,102,464 B（SHA256 `5F2BA50C1BB646A9651548DEA7FDE8973E532BF2F1ECA08F68DC49658B9E6B40`）、setup 7,960,663 B（SHA256 `1646FB6DD496572FE3ED3041F86EF655323250D8516073BF0BFEB4B237DD1FC7`），MSI 管理安装解包出的 exe 哈希与 release 一致，文件/产品版本均为 `1.2.0.0`。UI 实拍确认：非管理员红色闪动「以管理员方式运行」、5 链路并发实测（github/api/raw/codeload/assets 均带测试时间与延迟/速度）、诊断页 5 链路与代理状态、访问记录页自动识别 5 个浏览器共 129 条记录。受当前会话权限限制，绿色管理员状态、服务安装/删除、hosts 自动切换与 MSI 安装卸载需管理员环境实测。
+- **回归验证**：`cargo check` 0 错误；`cargo test` 21 项全部通过；`cargo build --release` 成功（本地 15,170,560 B；CI 发布版 15,181,312 B，SHA256 `647B6868542C31689155C3B5BADB5B0D77B209EFFB9D8C192F9D230EAB3F19F7`）；发布 MSI 7,106,560 B（SHA256 `C896CD1BC571B2CE5E06E753418733812738D2A482C4A4CD49F8D9C57B3F2167`）、setup 7,959,433 B（SHA256 `0F32E557D47A3DB57E54519CC2FC3C510E83FC590E1B32AA78914EF758EC11BF`），MSI 管理安装解包出的 exe 哈希与发布 exe 一致，文件/产品版本均为 `1.2.0.0`。UI 实拍确认：非管理员红色闪动「以管理员方式运行」、5 链路并发实测（github/api/raw/codeload/assets 均带测试时间与延迟/速度）、诊断页 5 链路与代理状态、访问记录页自动识别 5 个浏览器共 129 条记录。GitHub Actions `release` 运行 47735826802 成功并上传三类资产。受当前会话权限限制，绿色管理员状态、服务安装/删除、hosts 自动切换与 MSI 安装卸载需管理员环境实测。
 
 ---
 

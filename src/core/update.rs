@@ -158,9 +158,7 @@ fn fetch_release(url: &str) -> Result<Option<UpdateInfo>, String> {
         Err(ureq::Error::Status(403, _)) => {
             return Err("GitHub API 请求过于频繁（HTTP 403）".to_string())
         }
-        Err(ureq::Error::Status(code, _)) => {
-            return Err(format!("GitHub API 返回 HTTP {code}"))
-        }
+        Err(ureq::Error::Status(code, _)) => return Err(format!("GitHub API 返回 HTTP {code}")),
         Err(e) => return Err(format!("连接失败：{e}")),
     };
 
@@ -451,7 +449,10 @@ mod tests {
     fn test_mirror_prefixes_known_good_first() {
         let cfg = config::AppConfig::default();
         let prefixes = mirror_prefixes(&cfg);
-        assert_eq!(prefixes.first().map(String::as_str), Some("https://gh-proxy.com/"));
+        assert_eq!(
+            prefixes.first().map(String::as_str),
+            Some("https://gh-proxy.com/")
+        );
         assert!(prefixes
             .iter()
             .all(|p| p.starts_with("https://") && p.ends_with('/')));
