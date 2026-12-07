@@ -151,6 +151,8 @@ impl AppState {
                 overall: "—".to_string(),
                 proxy_detail: "—".to_string(),
                 tested_at: "—".to_string(),
+                proxy_enabled: false,
+                links: Vec::new(),
             },
             download_mirrors: Vec::new(),
             raw_pairs: Vec::new(),

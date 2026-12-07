@@ -22,6 +22,20 @@ export struct MirrorRow {
     ok: bool,
 }
 
+export struct ConnLink {
+    domain: string,
+    detail: string,
+    ok: bool,
+}
+
+export struct VisitRow {
+    time: string,
+    browser: string,
+    title: string,
+    url: string,
+    visits: string,
+}
+
 // ===== 纯函数工具 =====
 export global Util {
     pure public function mod(a: int, b: int) -> int {
@@ -218,6 +232,15 @@ component NavGlyph inherits Rectangle {
         MoveTo { x: 11.8; y: 9.0; }
         ArcTo { radius-x: 2.8; radius-y: 2.8; x: 6.2; y: 9.0; }
         ArcTo { radius-x: 2.8; radius-y: 2.8; x: 11.8; y: 9.0; }
+    }
+    if kind == 5 : Path {
+        width: 100%; height: 100%;
+        viewbox-x: 0; viewbox-y: 0; viewbox-width: 18; viewbox-height: 18;
+        stroke: root.stroke-col; stroke-width: 1.7px;
+        MoveTo { x: 9.0; y: 2.2; }
+        ArcTo { radius-x: 6.8; radius-y: 6.8; x: 9.0; y: 15.8; }
+        ArcTo { radius-x: 6.8; radius-y: 6.8; x: 9.0; y: 2.2; }
+        MoveTo { x: 9.0; y: 5.4; } LineTo { x: 9.0; y: 9.5; } LineTo { x: 12.2; y: 11.2; }
     }
 }
 
@@ -531,6 +554,7 @@ component HeaderCell inherits Rectangle {
 component SettingToggleRow inherits Rectangle {
     in property <string> title;
     in-out property <bool> checked: false;
+    callback toggled(bool);
 
     height: 40px;
     background: transparent;
@@ -554,6 +578,7 @@ component SettingToggleRow inherits Rectangle {
             LqSwitch {
                 x: 2px; y: (parent.height - self.height) / 2;
                 checked <=> root.checked;
+                toggled(v) => { root.toggled(v); }
             }
         }
     }
@@ -569,13 +594,13 @@ export component MainWindow inherits Window {
 
     // --- 窗口与导航状态 ---
     in property <string> win-title: "JSgithub · GitHub 加速器";
-    in property <string> app-version: "1.1.0.1";
+    in property <string> app-version: "1.2.0.0";
     in property <string> theme-label: "主题: 自动";
     in property <int> theme-mode: 0; // 0=自动 1=浅色 2=深色
     in property <bool> is-admin: false;
-    in-out property <int> active-tab: 0; // 0=概览加速 1=节点管理 2=下载加速 3=诊断日志 4=偏好设置
+    in-out property <int> active-tab: 0; // 0=概览加速 1=节点管理 2=下载加速 3=诊断日志 4=访问记录 5=偏好设置
     in-out property <length> sidebar-w: 184px;
-    in-out property <length> diag-top-h: 168px;
+    in-out property <length> diag-top-h: 210px;
 
     // --- 运行与动画状态 ---
     in property <bool> busy: false;
@@ -634,6 +659,9 @@ export component MainWindow inherits Window {
     in property <string> conn-overall: "—";
     in property <string> conn-proxy: "—";
     in property <string> conn-time: "—";
+    in property <[ConnLink]> conn-links: [];
+    in property <[VisitRow]> visit-rows: [];
+    in property <string> visit-summary: "尚未扫描浏览器历史";
     in property <string> log-text: "";
     in-out property <int> log-filter: 1;       // 0=DEBUG 1=INFO 2=ERROR
     in-out property <bool> log-debug-on: false;
@@ -682,6 +710,10 @@ export component MainWindow inherits Window {
     in-out property <bool> cfg-keep-on-exit: true;
     in-out property <bool> cfg-min-to-tray: true;
     in-out property <bool> cfg-auto-fallback-git: true;
+    in-out property <bool> cfg-startup: false;
+    in-out property <bool> cfg-service: false;
+    in property <string> service-status: "未安装";
+    in property <bool> service-busy: false;
     in-out property <bool> cfg-link-watch: true;
     in-out property <string> cfg-link-interval-str: "1000";
     in-out property <string> cfg-link-timeout-str: "1000";
@@ -698,6 +730,13 @@ export component MainWindow inherits Window {
     callback connectivity-clicked();
     callback cancel-clicked();
     callback open-settings-clicked();
+    callback admin-button-clicked();
+    callback startup-toggle-clicked(bool);
+    callback visit-refresh-clicked();
+    callback visit-clear-clicked();
+    callback visit-open-clicked(string);
+    callback service-toggle-clicked(bool);
+    callback service-refresh-clicked();
     callback theme-cycle-clicked();
 
     callback git-mirror-toggle-clicked();
@@ -825,12 +864,48 @@ export component MainWindow inherits Window {
                         clicked => { root.active-tab = 3; root.log-refresh-clicked(); }
                     }
                     NavItem {
-                        label: "偏好设置"; glyph: 4; selected: root.active-tab == 4;
-                        clicked => { root.open-settings-clicked(); root.active-tab = 4; }
+                        label: "访问记录"; glyph: 5; selected: root.active-tab == 4;
+                        clicked => { root.active-tab = 4; root.visit-refresh-clicked(); }
+                    }
+                    NavItem {
+                        label: "偏好设置"; glyph: 4; selected: root.active-tab == 5;
+                        clicked => { root.open-settings-clicked(); root.active-tab = 5; }
                     }
 
                     Rectangle { vertical-stretch: 1; }
                     HRule {}
+                    Rectangle { height: 4px; }
+
+                    // 管理员状态按钮：普通权限红色呼吸闪动，管理员绿色常亮
+                    admin-btn := Rectangle {
+                        width: 100%;
+                        height: 32px;
+                        border-radius: 6px;
+                        background: root.is-admin
+                            ? #2EA043
+                            : ((Math.mod(animation-tick() / 1ms, 1000) < 500) ? #E5484D : #9E1B20);
+
+                        admin-ta := TouchArea {
+                            mouse-cursor: root.is-admin ? MouseCursor.default : MouseCursor.pointer;
+                            clicked => {
+                                if !root.is-admin {
+                                    root.admin-button-clicked();
+                                }
+                            }
+                        }
+
+                        Text {
+                            width: 100%;
+                            height: admin-btn.height;
+                            text: root.is-admin ? "当前管理员模式" : "以管理员方式运行";
+                            font-size: 12.5px;
+                            font-weight: 700;
+                            color: #FFFFFF;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
                     Rectangle { height: 4px; }
 
                     // 底部彩色太阳/月亮主题切换按钮
@@ -1161,17 +1236,23 @@ export component MainWindow inherits Window {
                             }
                             HRule {}
                             HorizontalLayout {
-                                spacing: 20px;
-                                VerticalLayout {
-                                    horizontal-stretch: 1; spacing: 4px;
-                                    Text { text: "github.com"; font-size: 11.5px; font-weight: 700; color: Theme.dim; }
-                                    Text { text: root.conn-github; font-size: 13px; font-weight: 600; color: Theme.text; overflow: elide; }
+                                spacing: 14px;
+                                for link in root.conn-links : VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    Text { text: link.domain; font-size: 11px; font-weight: 700; color: Theme.dim; overflow: elide; }
+                                    Text {
+                                        text: link.detail;
+                                        font-size: 11.5px;
+                                        font-weight: 600;
+                                        color: link.ok ? Theme.text : #E5484D;
+                                        wrap: word-wrap;
+                                    }
                                 }
-                                Rectangle { width: 1px; background: Theme.stroke; }
-                                VerticalLayout {
+                                if root.conn-links.length == 0 : VerticalLayout {
                                     horizontal-stretch: 1; spacing: 4px;
-                                    Text { text: "raw.githubusercontent.com"; font-size: 11.5px; font-weight: 700; color: Theme.dim; }
-                                    Text { text: root.conn-raw; font-size: 13px; font-weight: 600; color: Theme.text; overflow: elide; }
+                                    Text { text: "尚未检测"; font-size: 13px; font-weight: 600; color: Theme.dim; }
+                                    Text { text: "点击右侧「实测连通与网速」，并发测试主站与资源链路"; font-size: 11.5px; color: Theme.dim; wrap: word-wrap; }
                                 }
                             }
                         }
@@ -1536,9 +1617,8 @@ export component MainWindow inherits Window {
                                 background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 8px;
                                 VerticalLayout {
                                     padding: 12px; spacing: 6px;
-                                    HorizontalLayout { spacing: 8px; Text { text: "github.com"; width: 84px; font-size: 12px; font-weight: 600; color: Theme.dim; } Text { text: root.conn-github; font-size: 12.5px; color: Theme.text; horizontal-stretch: 1; overflow: elide; } }
-                                    HorizontalLayout { spacing: 8px; Text { text: "raw 资源"; width: 84px; font-size: 12px; font-weight: 600; color: Theme.dim; } Text { text: root.conn-raw; font-size: 12.5px; color: Theme.text; horizontal-stretch: 1; overflow: elide; } }
-                                    HorizontalLayout { spacing: 8px; Text { text: "系统代理"; width: 84px; font-size: 12px; font-weight: 600; color: Theme.dim; } Text { text: root.conn-proxy; font-size: 12.5px; color: Theme.text; horizontal-stretch: 1; overflow: elide; } }
+                                    for link in root.conn-links : HorizontalLayout { spacing: 8px; Text { text: link.domain; width: 130px; font-size: 11.5px; font-weight: 600; color: Theme.dim; overflow: elide; } Text { text: link.detail; font-size: 12px; color: link.ok ? Theme.text : #E5484D; horizontal-stretch: 1; overflow: elide; } }
+                                    HorizontalLayout { spacing: 8px; Text { text: "系统代理"; width: 130px; font-size: 11.5px; font-weight: 600; color: Theme.dim; } Text { text: root.conn-proxy; font-size: 12px; color: Theme.text; horizontal-stretch: 1; overflow: elide; } }
                                 }
                             }
                         }
@@ -1558,7 +1638,7 @@ export component MainWindow inherits Window {
                                 ref-y = self.absolute-position.y + self.mouse-y;
                                 root.diag-top-h = max(136px, min(260px, root.diag-top-h + dy));
                             }
-                            double-clicked => { root.diag-top-h = 168px; }
+                            double-clicked => { root.diag-top-h = 210px; }
                         }
                     }
 
@@ -1676,8 +1756,99 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // ---------- 页 4：偏好设置（规则 16 极简卡片，一屏直览零啰嗦） ----------
+                // ---------- 页 4：访问记录（仅收录可加速的 GitHub 域名，本机浏览器历史） ----------
                 if root.active-tab == 4 : VerticalLayout {
+                    spacing: 0px;
+
+                    Rectangle {
+                        height: 56px;
+                        background: Theme.bg;
+                        HorizontalLayout {
+                            padding-left: 16px; padding-right: 16px;
+                            padding-top: 11px; padding-bottom: 11px;
+                            spacing: 10px;
+                            alignment: space-between;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: "GitHub 访问记录"; font-size: 16px; font-weight: 800; color: Theme.text; vertical-alignment: center; }
+                                Text { text: root.visit-summary; font-size: 11.5px; color: Theme.dim; vertical-alignment: center; }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LqButton { text: "刷新记录"; primary: true; clicked => { root.visit-refresh-clicked(); } }
+                                LqButton { text: "清空"; danger: true; min-w: 56px; clicked => { root.visit-clear-clicked(); } }
+                            }
+                        }
+                    }
+
+                    HRule {}
+
+                    Rectangle {
+                        height: 34px;
+                        background: Theme.panel;
+                        HorizontalLayout {
+                            padding-left: 16px; padding-right: 16px; spacing: 10px;
+                            Text { text: "访问时间"; width: 140px; font-size: 11.5px; font-weight: 700; color: Theme.dim; vertical-alignment: center; }
+                            Text { text: "浏览器"; width: 70px; font-size: 11.5px; font-weight: 700; color: Theme.dim; vertical-alignment: center; }
+                            Text { text: "页面 / 链接"; horizontal-stretch: 1; font-size: 11.5px; font-weight: 700; color: Theme.dim; vertical-alignment: center; }
+                            Text { text: "次数"; width: 46px; font-size: 11.5px; font-weight: 700; color: Theme.dim; vertical-alignment: center; horizontal-alignment: right; }
+                        }
+                    }
+                    HRule {}
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: Theme.card;
+                        clip: true;
+
+                        if root.visit-rows.length == 0 : VerticalLayout {
+                            alignment: center; spacing: 8px;
+                            Text { text: "暂无 GitHub 相关访问记录"; font-size: 14px; font-weight: 600; color: Theme.dim; horizontal-alignment: center; }
+                            Text { text: "自动读取本机所有主流浏览器（Chrome / Edge / Firefox / 360 / QQ / Opera 等）的本地历史，仅筛选可加速的 GitHub 域名"; font-size: 11.5px; color: Theme.dim; horizontal-alignment: center; }
+                        }
+
+                        ListView {
+                            for row in root.visit-rows : Rectangle {
+                                height: 50px;
+                                background: row-ta.has-hover ? Theme.hover : transparent;
+
+                                row-ta := TouchArea {
+                                    mouse-cursor: MouseCursor.pointer;
+                                    clicked => { root.visit-open-clicked(row.url); }
+                                }
+
+                                HorizontalLayout {
+                                    padding-left: 16px; padding-right: 16px; spacing: 10px;
+                                    Text { text: row.time; width: 140px; font-size: 12px; color: Theme.dim; vertical-alignment: center; overflow: elide; }
+                                    Text { text: row.browser; width: 70px; font-size: 12px; font-weight: 600; color: Theme.accent; vertical-alignment: center; overflow: elide; }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; alignment: center; spacing: 2px;
+                                        Text { text: row.title; width: 100%; font-size: 12.5px; font-weight: 600; color: Theme.text; overflow: elide; }
+                                        Text { text: row.url; width: 100%; font-size: 11px; color: Theme.dim; overflow: elide; }
+                                    }
+                                    Text { text: row.visits; width: 46px; font-size: 12px; color: Theme.dim; vertical-alignment: center; horizontal-alignment: right; }
+                                }
+
+                                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.stroke; }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: 34px;
+                        background: Theme.panel;
+                        HorizontalLayout {
+                            padding-left: 16px; padding-right: 16px;
+                            Text {
+                                text: "仅收录 github.com / api.github.com / raw.githubusercontent.com / codeload.github.com 等加速域名；记录只保存在本机，不上传。";
+                                font-size: 11px; color: Theme.dim; vertical-alignment: center; overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                // ---------- 页 5：偏好设置（规则 16 极简卡片，一屏直览零啰嗦） ----------
+                if root.active-tab == 5 : VerticalLayout {
                     padding: 20px;
                     spacing: 14px;
 
@@ -1740,6 +1911,39 @@ export component MainWindow inherits Window {
                                     Text {
                                         text: "低优先级后台探测，仅在 hosts 加速生效时运行；自动切换需管理员权限。";
                                         font-size: 11.5px; color: Theme.dim; wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+                                VerticalLayout {
+                                    padding: 16px; spacing: 2px;
+                                    Text { text: "系统集成"; font-size: 12.5px; font-weight: 700; color: Theme.accent; }
+                                    SettingToggleRow {
+                                        title: "开机启动 JSgithub（当前用户）";
+                                        checked <=> root.cfg-startup;
+                                        toggled(v) => { root.startup-toggle-clicked(v); }
+                                    }
+                                    HRule {}
+                                    SettingToggleRow {
+                                        title: "GithubJS 守护服务（SYSTEM 后台）";
+                                        checked <=> root.cfg-service;
+                                        toggled(v) => { root.service-toggle-clicked(v); }
+                                    }
+                                    HRule {}
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text {
+                                            text: "服务状态：" + root.service-status;
+                                            font-size: 12px; color: Theme.dim;
+                                            vertical-alignment: center; horizontal-stretch: 1;
+                                        }
+                                        LqButton {
+                                            text: "刷新状态"; min-w: 76px; btn-height: 26px;
+                                            enabled: !root.service-busy;
+                                            clicked => { root.service-refresh-clicked(); }
+                                        }
                                     }
                                 }
                             }

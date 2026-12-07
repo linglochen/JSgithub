@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+
+  <Bundle Name="JSgithub"
+          Version="$(var.ProductVersion)"
+          Manufacturer="LanQiao"
+          UpgradeCode="59332A50-0383-4B0F-9EA8-AB4934BAA8D6"
+          IconSourceFile="$(var.IconPath)">
+
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
+                                             LicenseUrl="https://github.com/linglochen/JSgithub"
+                                             SuppressRepair="yes" />
+    </BootstrapperApplication>
+
+    <Chain>
+      <MsiPackage SourceFile="$(var.MsiPath)" Compressed="yes" Vital="yes" />
+    </Chain>
+  </Bundle>
+</Wix>

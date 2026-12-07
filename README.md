@@ -15,27 +15,66 @@
 ## 功能
 
 - **一键 hosts 加速**：多源聚合 + DoH 实时解析，TCP 443 延迟测速、TLS 证书校验、真实下行测速，按域名选出可用 IP 写入系统 hosts。
-- **实时链路守护（默认开启）**：后台以低优先级线程按毫秒级间隔探测当前 hosts 链路；发现超时、拒绝或 TLS 干扰后，自动从内置官方 IP 与本地候选中并发选优、校验并原子切换 hosts，刷新 DNS 后继续访问，无需手动操作。
+- **实时链路守护（默认开启）**：后台以低优先级线程按毫秒级间隔探测当前 hosts 链路；发现超时、拒绝或 TLS 干扰后，自动从内置官方 IP 与本地候选中并发选优、校验并原子切换 hosts，刷新 DNS 后继续访问，无需手动操作。任一条链路超时只切换该条 IP，不影响其他域名。
+- **五链路并发实测**：一键并发测试 `github.com`、`api.github.com`、`raw.githubusercontent.com`、`codeload.github.com`、`github.githubassets.com`，自动切换或手动重新优选后同步刷新实测状态与测试时间。
 - **全环境容错**：自动清理只读属性；原子替换失败时回退原地覆写；hosts 完全锁死时自动降级为 Git 镜像加速。失败不留 `.tmp` 残留。
 - **Git 镜像加速**：自动测速并写入 `url.<mirror>.insteadOf`，保留 `pushInsteadOf` 让 push 仍走官方；修改前备份，失败自动回滚。
 - **下载加速**：把 GitHub 仓库 / Release / Raw / Blob 链接转换为镜像直链；镜像测速会校验 ZIP 魔数，过滤“假 200”广告页。
 - **GitHub 更新**：启动时自动检查一次 Release；设置中可配置运行期间自动检查间隔；状态栏提供「检查更新」；直连失败时自动切换到可用加速链路，下载 exe 后自动替换并重启。
-- **岚乔 UI**：浅色/深色/跟随系统三态主题，5 页导航、5 列节点表、搜索/排序/列宽拖拽、整窗拖放导入、系统托盘常驻。
+- **管理员状态按钮**：左侧栏常驻；普通权限红色闪动「以管理员方式运行」，点击弹出 UAC 自动重启；管理员绿色「当前管理员模式」。
+- **系统集成**：设置页可开启 `GithubJS` SYSTEM 守护服务与当前用户开机启动（写 HKCU Run 绝对路径）；关闭服务即停止并删除服务项、服务日志，关闭开机启动即删除启动项，无文件残留。
+- **安装 / 便携双形态**：Release 同时提供便携 `JSgithub.exe`、`JSgithub-1.2.0.0.msi`、`JSgithub-1.2.0.0-setup.exe`；安装版数据落 `C:\ProgramData\LanQiao\JSgithub`，卸载自动停服务、删启动项、还原 hosts/Git 配置并清理数据目录。
+- **GitHub 访问记录**：自动识别本机所有主流浏览器（Chrome / Edge / Firefox / Brave / Opera / Vivaldi / 360 / QQ / UC / 搜狗 / 华为等 Chromium 与 Firefox 内核），只筛选可加速的 GitHub 域名并记录访问时间、浏览器、标题、链接与次数；本机保存、可清空，卸载时一并删除。
+- **岚乔 UI**：浅色/深色/跟随系统三态主题，6 页导航、5 列节点表、搜索/排序/列宽拖拽、整窗拖放导入、系统托盘常驻。
 - **便携**：默认把配置、日志、候选清单放在 exe 同目录；目录不可写时自动落到 `%LOCALAPPDATA%\LanQiao\JSgithub`。
 
 ---
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/linglochen/JSgithub/releases) 下载 `JSgithub.exe`。
+1. 从 [Releases](https://github.com/linglochen/JSgithub/releases) 下载 `JSgithub.exe`（便携版）、`JSgithub-1.2.0.0.msi` 或 `JSgithub-1.2.0.0-setup.exe`（安装版）。
 2. 双击运行。首次启用 hosts 加速时，程序会按需弹出 UAC 提权确认。
 3. 点击「一键加速」。如果 hosts 写入受安全软件拦截，程序会自动尝试 Git 镜像降级。
 4. 加速生效后，实时链路守护默认开启；可在「偏好设置 → 实时链路守护」调整探测间隔/超时或关闭。
 5. 不想改 hosts 时，可在「节点管理 / 下载加速 / 偏好设置」中使用免提权的 Git 镜像与下载直链功能。
+6. 普通权限时左侧栏显示红色闪动「以管理员方式运行」，点击即可 UAC 重启；管理员下显示绿色「当前管理员模式」。
+7. 需要后台守护或开机启动时，在「偏好设置 → 系统集成」打开 `GithubJS` 服务或开机启动。
 
 > 程序退出默认保留已写入的 hosts 加速，可在「偏好设置 → 运行与托盘」中关闭。
 > 首次写入前会备份原 hosts 到 `C:\Windows\System32\drivers\etc\hosts.github_backup`。
 > 自动切换 hosts 需要管理员权限；普通权限运行时守护只提示一次，不探测、不改写 hosts。
+> 安装版由 MSI 写入 HKLM 安装标记，数据目录为 `C:\ProgramData\LanQiao\JSgithub`；卸载会停止并删除 `GithubJS` 服务、删除开机启动项、还原 hosts/Git 配置并清理数据目录。
+> 「访问记录」自动读取本机所有主流浏览器本地历史中的 GitHub 相关链接，数据仅保存在本机。
+
+---
+
+## 系统集成与卸载
+
+### 管理员模式
+
+- 左侧栏状态按钮实时反映当前权限：普通权限为红色闪动「以管理员方式运行」，点击后通过 UAC 以 `--elevated --action admin` 重启；管理员为绿色「当前管理员模式」。
+- 修改系统 hosts、安装/删除服务、全量还原等操作必须管理员；免提权的 Git 镜像、下载直链、访问记录等功能不受影响。
+
+### GithubJS 守护服务
+
+- 「偏好设置 → 系统集成」可开启/关闭 `GithubJS` 服务；开启后由 Windows 服务管理器以 `LocalSystem` 自动启动，设置 `AUTO_START`，开机即后台守护 hosts。
+- 服务进程以 `--service --config <配置> --candidates <候选>` 运行，复用同一套实时链路守护逻辑，状态写入 `service_status.json`。
+- 关闭服务：停止 → 删除服务项 → 删除 `service.log`、`service_status.json`、`service_boot_error.log`；不残留服务注册表项或服务文件。
+
+### 开机启动
+
+- 开启后写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值为当前 exe 的绝对路径（带引号）；关闭即删除该值。
+- 启动项只指向 exe，不复制任何文件；移动/更新 exe 后启动时会自动校正为新绝对路径。
+
+### 安装与完美卸载
+
+| 形态 | 文件 | 行为 |
+|------|------|------|
+| 便携版 | `JSgithub.exe` | 配置/日志/候选默认在 exe 同目录；不可写时落 `%LOCALAPPDATA%\LanQiao\JSgithub` |
+| MSI | `JSgithub-1.2.0.0.msi` | per-machine 安装到 `C:\Program Files\JSgithub`，写 HKLM 安装标记与 ProgramData 数据目录 |
+| 安装引导 | `JSgithub-1.2.0.0-setup.exe` | WiX Burn 引导，内嵌 MSI，双击安装/卸载 |
+
+卸载流程：关闭正在运行的 JSgithub → 停止并删除 `GithubJS` 服务 → 删除 HKCU 开机启动项 → 还原 hosts（存在备份时）→ 还原 Git 镜像/代理/调优 → 删除 `config.json`、日志、候选、各类备份与 `visit_history.json` → 删除 ProgramData 数据目录 → MSI 删除 Program Files 文件、快捷方式与 HKLM 安装标记。升级安装不会触发数据清理，配置与备份会保留。
 
 ---
 
@@ -80,11 +119,11 @@ cargo test
 发布新版本：
 
 ```powershell
-git tag v1.1.0.1
-git push origin v1.1.0.1
+git tag v1.2.0.0
+git push origin v1.2.0.0
 ```
 
-推送到 `v*` tag 后，GitHub Actions 会自动在 Windows runner 上构建并把 `JSgithub.exe` 上传到对应 Release。
+推送到 `v*` tag 后，GitHub Actions 会在 Windows runner 上构建并上传 `JSgithub.exe` 便携版、`JSgithub-<版本>.msi` 与 `JSgithub-<版本>-setup.exe` 到对应 Release。
 
 ---
 
@@ -92,26 +131,33 @@ git push origin v1.1.0.1
 
 ```text
 src/
-├── main.rs              UI 粘合、Slint 回调、事件泵、定时器
+├── main.rs              UI 粘合、Slint 回调、事件泵、定时器、卸载清理
 ├── state.rs             全局状态（表格、排序、列宽、更新状态）
 ├── core/
-│   ├── config.rs        配置、默认源/镜像、数据目录
+│   ├── config.rs        配置、默认源/镜像、数据目录、安装版识别
 │   ├── logger.rs        文件轮转日志 + 内存环形缓冲
 │   ├── fileio.rs        零残留安全写入（RAII + 原子替换 + 原地覆写）
 │   ├── hosts.rs         系统 hosts 读写/备份/还原 + 候选清单
-│   ├── link_watch.rs    实时链路守护：轮转探测、自动选优、原子切换
-│   ├── network.rs       TCP/TLS/HTTPS 测速、多源拉取、DoH
+│   ├── link_watch.rs    实时链路守护：轮转探测、自动选优、原子切换、切换后测速
+│   ├── network.rs       TCP/TLS/HTTPS 测速、五链路并发诊断、多源拉取、DoH
 │   ├── git_accel.rs     Git 镜像 insteadOf / pushInsteadOf
 │   ├── proxy.rs         系统代理探测 + Git 代理开关
 │   ├── download.rs      下载直链生成与镜像验真
 │   ├── update.rs        GitHub Release 检查与便携版自更新
-│   └── service.rs       业务编排与 ServiceEvent
+│   ├── service.rs       业务编排与 ServiceEvent
+│   ├── service_runtime.rs  GithubJS SYSTEM 服务运行时与配置热重载
+│   └── visit_history.rs 全浏览器 GitHub 访问记录（Chromium + Firefox 内核）
 ├── win32/
 │   ├── admin.rs         管理员检测、UAC 续接、单实例
+│   ├── service.rs       SCM 安装/更新/启动/停止/删除/状态
+│   ├── startup.rs       HKCU Run 开机启动
 │   ├── winpos.rs        窗口定位、图标、拖放、剪贴板
 │   └── tray.rs          纯 Win32 系统托盘
 ui/
 └── window.slint         单文件 Slint UI
+installer/
+├── Product.wxs          WiX MSI 定义
+└── Bundle.wxs           WiX Burn setup.exe 定义
 ```
 
 ---

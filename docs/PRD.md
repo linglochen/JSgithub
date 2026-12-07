@@ -8,6 +8,7 @@
 
 | 版本号 | 日期 | 作者 |
 |--------|------|------|
+| V 1.2.0.0 | 2026-12-06 | 岚乔 / 用户 |
 | V 1.1.0.1 | 2026-12-06 | 岚乔 / 用户 |
 
 ### 1. 需求背景
@@ -118,8 +119,13 @@
 | 候选管理 | 候选列表 CRUD、搜索、排序与测速 | 支持实时关键词搜索、列宽拖拽与双击自适应、表头排序/右键显隐、单选/全量测速、右键复制 IP、拖入本地 hosts 文件导入 | P0 |
 | 诊断与配置 | 连通性诊断与实时日志面板 | 一键检测当前生效 IP 的 TCP/HTTPS 连通性与系统代理冲突；可拖宽右侧面板展示分级着色日志与打开日志文件 | P0 |
 | 诊断与配置 | 图形化设置与定时自动刷新 | 可视化修改退出行为（默认保留加速）、开启自动更新、严格 TLS、HTTPS 精确选优、实时链路守护开关/间隔/超时、测速超时、定时刷新间隔与镜像列表 | P0 |
-| 更新 | GitHub Release 检查与链路回退 | 启动/定时/手动检查 Release；直连失败时自动切换 gh-proxy 等加速链路；exe 下载支持直连 + 多镜像轮询与大小/PE 校验 | P0 |
+| 更新 | GitHub Release 检查与链路回退 | 启动/定时/手动检查 Release；直连失败时自动切换 gh-proxy 等加速链路；exe/setup 下载支持直连 + 多镜像轮询与大小/PE 校验 | P0 |
 | 桌面规范 | 岚乔 UI 规范、三态主题与系统托盘 | Auto/Light/Dark 主题循环（监听系统注册表）、run() 前中心上移 4% 启动定位、全尺寸 Win32 图标、单实例互斥、托盘常驻、统一居中关于页 | P0 |
+| 权限与系统集成 | 管理员状态按钮 | 左侧栏常驻：非管理员红色闪动「以管理员方式运行」，点击 UAC 重启；管理员绿色「当前管理员模式」 | P0 |
+| 权限与系统集成 | GithubJS 守护服务与开机启动 | 服务以 LocalSystem 后台守护 hosts；设置可开关；开机启动写 HKCU Run 绝对路径；关闭后删除服务项与启动项，无残留 | P0 |
+| 安装与卸载 | MSI / setup.exe / 便携三形态 | Release 同时提供便携 exe、MSI、setup.exe；安装版数据落 ProgramData；卸载停服务、删启动项、还原 hosts/Git 配置并清理数据目录 | P0 |
+| 还原与测速 | 停用全量还原与切换测速 | 停用加速时还原 hosts + Git 镜像 + Git 代理 + Git 调优；自动/手动切换链路后对新链路做真实 HTTPS 下载测速并展示；主站/api/raw/codeload/assets 五条链路并发实测 | P0 |
+| 诊断与配置 | GitHub 访问记录 | 自动识别本机所有主流浏览器（Chromium + Firefox 内核），仅筛选可加速的 GitHub 域名；记录访问时间、浏览器、标题、链接与次数，本机保存、可清空、可点击重新打开 | P1 |
 
 ---
 
@@ -592,6 +598,192 @@
 | hosts 写入失败 | 权限不足/安全软件锁定 | 不破坏原 hosts，30 秒冷却 | 状态栏红字提示具体原因 |
 | 用户刚还原 hosts | 守护线程持有旧快照 | 切换前重新读取最新映射，域名已变化则跳过 | 不会覆盖刚还原的 hosts |
 | 设置页修改间隔/超时 | 保存配置 | 下一轮 `snapshot()` 自动读取新值，无需重启 | 设置页即时生效 |
+
+---
+
+### 功能 8：管理员状态按钮与 UAC 重启
+
+**功能描述**
+
+左侧导航栏底部、主题切换按钮上方常驻一枚权限状态按钮：
+
+- 普通权限：红底白字「以管理员方式运行」，以 800~1000ms 周期做明暗呼吸闪动；点击后直接发起 UAC，以管理员身份重启当前 exe，并保留当前操作意图。
+- 管理员权限：绿底白字「当前管理员模式」，不再闪动；点击无破坏性动作。
+- 按钮位于侧栏 `vertical-stretch` 与主题按钮之间，宽度随侧栏自适应，高度 32px，上下左右留白符合岚乔规则 15。
+
+**用户流程**
+
+```text
+[侧栏权限按钮]
+  ├─ 管理员 → 绿色「当前管理员模式」→ 点击无操作
+  └─ 普通权限 → 红色闪动「以管理员方式运行」
+       ↓ 点击
+     [释放单实例互斥锁] → ShellExecuteW("runas", 当前 exe, "--elevated --action admin")
+       ├─ UAC 同意 → 管理员实例启动并接管 → 原实例退出
+       └─ UAC 取消/拒绝 → 重新获取单实例锁 → 状态栏红字提示，按钮保持红色闪动
+```
+
+**状态机**
+
+| 状态 | 进入条件 | 退出条件 | 用户可见表现 |
+|------|----------|----------|--------------|
+| `AdminButtonNormal` | `is_admin=false` | 提权成功 | 红色闪动按钮 |
+| `AdminButtonElevating` | 已点击、UAC 未返回 | UAC 同意/取消 | 按钮保持闪动，状态栏提示「正在请求管理员权限…」 |
+| `AdminButtonAdmin` | `is_admin=true` | 程序退出 | 绿色常亮按钮 |
+
+**文案规范**
+
+| 场景 | 文案 |
+|------|------|
+| 普通权限按钮 | `以管理员方式运行` |
+| 管理员按钮 | `当前管理员模式` |
+| UAC 取消 | `已取消管理员提权，当前仍为普通权限` |
+
+---
+
+### 功能 9：GithubJS 守护服务与开机启动
+
+**功能描述**
+
+新增 Windows 服务 `GithubJS`，以 `LocalSystem` 账户运行同一 `JSgithub.exe` 的无界面服务模式（`--service`）。服务复用实时链路守护引擎，在用户未打开主界面时持续探测 hosts、自动切换可用 IP、刷新 DNS。主界面仍以当前登录用户运行，通过 `C:\ProgramData\LanQiao\JSgithub\config.json` 与服务共享配置，通过 SCM 查询服务状态。
+
+设置页新增「系统集成」卡片：
+
+- `开机启动`：写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\JSgithub`，值为当前 exe 的绝对路径（含引号），不需要管理员。
+- `GithubJS 守护服务`：安装/启动或停止/删除服务，需要管理员；开关状态保存到 `service_enabled`。
+- 服务状态文案：`未安装` / `已停止` / `启动中` / `运行中（SYSTEM）` / `停止中`。
+
+**服务安装参数**
+
+```text
+ImagePath = "<InstallDir>\JSgithub.exe" --service
+            --config "<DataDir>\config.json"
+            --candidates "<DataDir>\github_hosts.txt"
+Start     = AUTO_START
+Account   = LocalSystem
+Service   = GithubJS
+```
+
+**关闭清理**
+
+- 关闭开机启动：删除 `HKCU\...\Run\JSgithub` 值。
+- 关闭守护服务：停止服务 → `DeleteService` → 删除 `service.log`、`service_status.json`；不删除用户配置与 hosts。
+- 两者同时关闭：服务项、Run 值、服务日志全部移除；不残留服务注册表项或启动文件。
+
+**状态机**
+
+| 状态 | 进入条件 | 退出条件 | 用户可见表现 |
+|------|----------|----------|--------------|
+| `ServiceNotInstalled` | 从未安装或已删除 | 开启服务 | 设置卡片显示「未安装」 |
+| `ServiceStopped` | 已安装未运行 | 启动成功 | 显示「已停止」，开关可重试 |
+| `ServiceRunning` | SCM 状态 RUNNING | 停止/删除 | 显示「运行中（SYSTEM）」 |
+| `ServicePending` | 启动/停止中 | 状态稳定 | 显示「启动中/停止中」，开关禁用 |
+| `ServiceError` | 安装/删除/启动失败 | 用户重试 | 红字显示 Win32 错误码与建议 |
+
+**字段规范**
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `startup_enabled` | bool | `false` | 开机启动主界面 |
+| `service_enabled` | bool | `false` | 安装并运行 GithubJS 守护服务 |
+
+---
+
+### 功能 10：MSI / setup.exe 安装模式与完美卸载
+
+**功能描述**
+
+在保留便携单文件 `JSgithub.exe` 的基础上，Release 增加：
+
+- `JSgithub-1.2.0.0.msi`：WiX per-machine MSI，安装到 `C:\Program Files\JSgithub`，写入 `HKLM\SOFTWARE\LanQiao\JSgithub` 安装标记与 ProgramData 数据目录 ACL。
+- `JSgithub-1.2.0.0-setup.exe`：WiX Burn 引导程序，内嵌 MSI，提供双击安装/卸载入口。
+
+安装版启动时通过 `HKLM\SOFTWARE\LanQiao\JSgithub\Mode=installed` 识别，数据目录改为 `C:\ProgramData\LanQiao\JSgithub`。便携版仍使用 exe 同目录配置。
+
+**卸载流程**
+
+```text
+[MSI 卸载 / setup.exe 卸载]
+  → CloseApplication 关闭运行中的 JSgithub
+  → ServiceControl 停止并删除 GithubJS 服务
+  → 自定义动作 JSgithub.exe --elevated --no-gui --action uninstall-cleanup
+       ├─ 删除 HKCU Run 启动项
+       ├─ 还原 hosts：优先用原始备份，缺失则按标记段剔除；保留用户非加速条目
+       ├─ 还原 Git 镜像 insteadOf / pushInsteadOf、Git 代理、Git 传输调优
+       ├─ 删除 hosts.github_backup
+       ├─ 删除 C:\ProgramData\LanQiao\JSgithub
+       ├─ 删除 %LOCALAPPDATA%\LanQiao\JSgithub
+       └─ 删除服务日志/状态文件
+  → MSI 删除 Program Files 文件、开始菜单/桌面快捷方式、HKLM 安装标记
+  → 结束，无服务项、无启动项、无数据目录残留
+```
+
+**异常与边界**
+
+| 场景 | 处理 |
+|------|------|
+| 卸载时服务正在写 hosts | 先停服务并等待 10s，再还原 |
+| 备份缺失 | 按 `# === GitHub Accelerate Start/End ===` 标记剔除加速段 |
+| 用户手动改过 hosts | 只移除 JSgithub 加速段，保留用户其他条目 |
+| Git 未安装 | 跳过 Git 配置还原并记日志，不阻断卸载 |
+| 安装版被手动删除目录 | MSI 修复/卸载仍按注册表清理服务、启动项、数据目录 |
+| 便携版直接删除 exe | 服务若已安装会指向失效路径；下次安装/设置页提供服务清理入口 |
+
+---
+
+### 功能 11：停用全量还原与切换链路测速
+
+**功能描述**
+
+`停用加速` 不再只还原 hosts，而是一次性还原本程序改动过的全部配置：
+
+1. hosts 原始备份还原并刷新 DNS。
+2. Git 镜像 `insteadOf` / `pushInsteadOf` 还原。
+3. Git 代理配置还原。
+4. Git 传输调优参数还原。
+
+自动链路切换（`LinkFailover`）或手动「重新优选」完成后，对刚切换的核心域名执行一次真实 HTTPS 下行测速（`measure_real_speed`，超时取 `test_timeout_secs`），并同步刷新右上「实测状态」卡片（含测试时间 `YYYY-MM-DD HH:MM:SS`）：
+
+- 状态栏：`切换后测速：github.com（140.82.112.3）2.4 MB/s / 38 ms · 2026-12-07 09:52:48`
+- 「实测状态」卡片：对应域名行即时更新 IP / 来源 / 延迟 / 速度，测试时间同步刷新。
+- 候选表「下载速度」列：对应 `(IP, 域名)` 行即时更新。
+- 日志：记录切换前后 IP、TCP 延迟与实测速度。
+
+「实测连通与网速」与自动切换后的测速均并发覆盖 5 条核心链路：`github.com`、`api.github.com`、`raw.githubusercontent.com`、`codeload.github.com`、`github.githubassets.com`；任一条实时探测超时只切换该条链路的 IP，不影响其他链路。
+
+**状态机**
+
+| 状态 | 进入条件 | 退出条件 | 用户可见表现 |
+|------|----------|----------|--------------|
+| `RestoreAll` | 点击停用/强制还原 | 全部还原完成 | 进度文案逐项显示 hosts → Git 镜像 → 代理 → 调优 |
+| `PostSwitchSpeed` | 切换写入成功 | 测速完成/超时 | 状态栏与速度列更新，失败显示「测速失败」 |
+| `RestorePartial` | 某项还原失败 | 用户重试 | hosts 已还原，红字列出失败项，不整体回滚 |
+
+---
+
+### 功能 12：GitHub 访问记录
+
+**功能描述**
+
+在「访问记录」页自动识别本机所有主流浏览器的历史数据库（只读副本），包括 Chromium 内核（Edge、Chrome、Chrome Beta/Dev/Canary、Brave、Opera、Vivaldi、Chromium、360 安全/极速、QQ、UC、搜狗、华为、猎豹、傲游、百度、Yandex、Arc、CocCoc 等）与 Firefox 内核（Firefox、LibreWolf、Waterfox、Pale Moon、SeaMonkey、Zen、Floorp、Tor 等），并浅层扫描未知浏览器数据目录。仅保留可加速的 GitHub 域名（`github.com`、`api.github.com`、`raw.githubusercontent.com`、`codeload.github.com`、`github.githubassets.com`、`*.githubusercontent.com` 等），合并去重后写入数据目录 `visit_history.json`，最多保留 500 条。
+
+| 字段 | 说明 |
+|------|------|
+| 访问时间 | Chrome/Edge 时间戳转本地时间 `YYYY-MM-DD HH:MM:SS` |
+| 浏览器 | 自动识别的浏览器名称（Edge / Chrome / Firefox / Opera / 360安全浏览器 / QQ浏览器等） |
+| 页面 / 链接 | 网页标题 + 完整 URL，点击行用默认浏览器重新打开 |
+| 次数 | 浏览器记录的 `visit_count` |
+
+- 数据只保存在本机，不上传；「清空」只删除本程序的记录缓存，不修改浏览器历史。
+- 浏览器运行中通过复制 `History` + `-wal/-shm` 后只读查询，不锁浏览器数据库。
+- 扫描失败（数据库损坏/被占用/权限不足）时保留旧记录，并在页头提示失败原因；不因访问记录影响加速主流程。
+
+**验收点**
+
+1. 打开「访问记录」自动刷新；自动识别本机已安装的 Chromium / Firefox 内核浏览器（含多用户配置），只出现 GitHub 相关 URL，普通网站与 vscode.dev 等非 GitHub 域名不出现。
+2. 同一 URL 多次访问合并为一条，时间取最新，次数取最大；不同浏览器访问同一 URL 时显示最近一次访问的浏览器。
+3. 点击记录行可在默认浏览器打开原链接。
+4. 卸载清理时删除 `visit_history.json`，不留访问记录。
 
 ---
 

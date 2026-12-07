@@ -114,9 +114,30 @@
 - **影响面**：后台网络探测与 hosts 自动写入、设置页新增卡片、更新检查/下载链路、版本号与发布产物。
 - **回归验证**：`cargo check` 0 错误；`cargo test` 14/14 通过（新增旧配置默认值、范围钳制、候选收集、核心域名轮转 4 项测试）；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo build --release --locked` 成功；PE `FileVersion/ProductVersion = 1.1.0.1`，本地构建 `13,190,144` 字节、SHA256 `561CED168F882359899D28C52CCD846F1A7A23145666B4A6E1D435FF3ED6A2CF`；GitHub Actions 发布资产同为 `13,190,144` 字节、SHA256 `B6DA26C376543CBD74E6332116C146BE60A650ED843E4379F95DA49C685F87C5`（构建环境差异）；设置页/关于页截图经 Slint 预览程序实拍核对。首次 Actions 发布因 tag 尚未可被 Release API 发现而失败，重跑失败任务后成功，资产 `digest` 与 Release 页面一致。受当前会话非管理员权限限制，真实 hosts 自动改写切换需提权后实测。
 
+## [2026-12-07] 变更 11：管理员入口、GithubJS SYSTEM 服务、开机启动、MSI/setup 与五链路访问记录
+- **变更类型**：新增功能 / 安装交付 / 视觉修复
+- **触发原因**：用户要求非管理员时左侧栏显示红色闪动提权按钮、管理员显示绿色状态；新增 SYSTEM 守护服务 `GithubJS` 与开机启动；关闭后无残留；GitHub 同时提供 MSI、setup 与便携 exe；卸载与停用加速必须还原全部配置；自动/手动切换链路后同步测速并显示测试时间；主站与资源链路 3~5 条并发测速；记录浏览器中与 GitHub 加速相关的访问；修复托盘图标透明与 exe 左上角未知程序图标。
+- **改了什么**：
+  - 管理员入口：`ui/window.slint` 左侧栏新增状态按钮，普通权限红色 500ms 呼吸闪动「以管理员方式运行」，管理员绿色「当前管理员模式」；`main.rs` 调用 `admin::relaunch_as_admin("admin")` 发起 UAC 并退出当前实例，续接动作 `enable/disable/restore/clean/service-on/service-off`。
+  - 服务与启动项：新增 `src/win32/service.rs`（SCM 安装/更新/启动/停止/删除/状态，`LocalSystem` + `AUTO_START`）、`src/core/service_runtime.rs`（`StartServiceCtrlDispatcherW`、控制处理器、配置热重载、复用 `link_watch`、写 `service_status.json`）、`src/win32/startup.rs`（HKCU Run 绝对路径写入/删除/校正）；设置页新增「系统集成」卡片，启动时自动校正；关闭服务删除服务项与 `service.log/service_status.json/service_boot_error.log`。
+  - 安装交付：新增 `installer/Product.wxs`（WiX 5 per-machine MSI，Codepage 936，HKLM 安装标记，ProgramData ACL，快捷方式，`util:CloseApplication`，卸载自定义动作）与 `installer/Bundle.wxs`（Burn setup.exe）；`.github/workflows/release.yml` 增加 WiX 安装与 MSI/setup 构建、三资产上传。
+  - 数据目录：`config.rs` 识别 HKLM `Mode=installed`，安装版数据落 `C:\ProgramData\LanQiao\JSgithub`，便携版仍优先 exe 同目录；`main.rs --action uninstall-cleanup` 停服务、删启动项、还原 hosts/Git 镜像/代理/调优、删配置/日志/备份/访问记录并清 ProgramData。
+  - 测速：`network::run_connectivity_test()` 改为 5 条核心链路并发（`github.com`、`api.github.com`、`raw.githubusercontent.com`、`codeload.github.com`、`github.githubassets.com`）；`ConnectivityReport` 新增 `links`/`proxy_enabled` 与 `recompute_summary()`；自动切换后 `LinkSpeed` 更新对应链路与 `YYYY-MM-DD HH:MM:SS` 测试时间；手动「重新优选」完成后自动补做一次端到端测速。
+  - 访问记录：新增 `src/core/visit_history.rs`（rusqlite bundled，只读复制浏览器 History/places.sqlite + `-wal/-shm`，自动识别 Chromium 内核 Edge、Chrome/Beta/Dev/Canary、Brave、Opera/GX、Vivaldi、360 安全/极速、QQ、UC、搜狗、华为、猎豹、傲游、百度、Yandex、Arc 等与 Firefox 内核 Firefox、LibreWolf、Waterfox、Pale Moon、SeaMonkey、Zen、Floorp、Mullvad、Tor 等，并浅层扫描未知浏览器数据目录；筛选 GitHub 相关加速域名，合并去重、最多 500 条、`visit_history.json` 本机保存）；UI 新增第 6 页「访问记录」，支持刷新、清空、点击行重新打开链接。
+  - 图标修复：`winpos.rs` / `tray.rs` 原先用 `LoadIconW(inst, MAKEINTRESOURCE(2))`，读到的是单个图标资源而非图标组，导致窗口与托盘图标为空；改为资源 ID `1`（winresource 写入的 `GROUP_ICON` 名称）。
+  - 版本：Cargo 包版本 `1.2.0`，exe 文件/产品版本与界面显示统一 `1.2.0.0`；PRD 增补功能 12 与五链路并发、测试时间验收点；README 增补系统集成、安装卸载、访问记录与三形态发布说明。
+- **影响面**：左侧栏、设置页、诊断页/概览页实测卡片、新增访问记录页；SCM 服务与 HKCU 启动项；hosts/Git 全量还原；MSI/setup 打包；exe 与托盘图标。
+- **回归验证**：`cargo check` 0 错误；`cargo test` 21 项全部通过；`cargo build --release` 成功，`target\release\JSgithub.exe` 15,170,560 B（SHA256 `44ABD64E72DC9E5E81DF128EA6261227ACE8D6D6652698FA9C065669A27999B5`）；MSI 7,102,464 B（SHA256 `5F2BA50C1BB646A9651548DEA7FDE8973E532BF2F1ECA08F68DC49658B9E6B40`）、setup 7,960,663 B（SHA256 `1646FB6DD496572FE3ED3041F86EF655323250D8516073BF0BFEB4B237DD1FC7`），MSI 管理安装解包出的 exe 哈希与 release 一致，文件/产品版本均为 `1.2.0.0`。UI 实拍确认：非管理员红色闪动「以管理员方式运行」、5 链路并发实测（github/api/raw/codeload/assets 均带测试时间与延迟/速度）、诊断页 5 链路与代理状态、访问记录页自动识别 5 个浏览器共 129 条记录。受当前会话权限限制，绿色管理员状态、服务安装/删除、hosts 自动切换与 MSI 安装卸载需管理员环境实测。
+
 ---
 
 ## 二、坑点档案
+
+## 坑 3：托盘图标透明、exe 左上角显示未知程序图标
+- **症状**：exe 已通过 `winresource` 嵌入 `assets/lanqiao.ico`，文件属性有版本信息，但窗口左上角仍是空白/未知图标，系统托盘图标透明不可见。
+- **定位**：`winpos::apply_icon_from_exe_resource()` 与 `tray::spawn()` 都使用 `LoadIconW(inst, MAKEINTRESOURCE(2))`。用 `EnumResourceNames` 检查 exe 资源发现 `RT_GROUP_ICON` 名称是 `1`，`RT_ICON` 有 `1..7` 个单尺寸资源；`LoadIconW` 必须传图标组名称，传单个图标 ID `2` 返回 0，窗口/托盘图标因此为空。
+- **解法**：两处统一改为 `LoadIconW(inst, 1 as *const u16)`；MSI 直接用同一个 exe 作为图标来源，不再复制 ICO。
+- **回归验证**：重新编译后窗口标题栏、任务栏、托盘均显示岚乔蓝图标；用 `EnumResourceNames` 核对 `GROUP_ICON=1`。
 
 ## 坑 2：Slint `renderer-software` 下 `⚙`/`✓` 等无变体符号在微软雅黑字体中渲染为空白占位导致按钮文字右偏
 - **症状**：顶部「⚙ 设置」与加速条「✓ Git 镜像」文字视觉偏右，左侧留出约一个字符宽的空白。

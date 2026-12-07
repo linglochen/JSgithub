@@ -1,4 +1,5 @@
 /target/
+/.tools/
 /*.exe
 /app.log
 /app.log.*
@@ -7,5 +8,9 @@
 /git_mirror_backup.json
 /git_tuning_backup.json
 /git_proxy_backup.json
+/visit_history.json
+/service_status.json
+/service.log
+/service.log.*
 *.broken
 *.pdb

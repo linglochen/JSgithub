@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const APP_VERSION: &str = "1.1.0.1";
+pub const APP_VERSION: &str = "1.2.0.0";
 pub const APP_TITLE: &str = "JSgithub · GitHub 加速器";
 
 pub const DEFAULT_REMOTE_SOURCES: &[&str] = &[
@@ -65,6 +65,10 @@ pub struct AppConfig {
     pub selection_https_timeout: f64,
     /// 退出程序时是否保留已写入的 hosts 加速（默认 true，不破坏用户正在进行的加速）
     pub keep_accel_on_exit: bool,
+    /// 开机启动主界面（HKCU Run，绝对路径）
+    pub startup_enabled: bool,
+    /// 安装并运行 GithubJS 守护服务（LocalSystem）
+    pub service_enabled: bool,
     /// 点击关闭按钮时是否最小化到托盘
     pub minimize_to_tray: bool,
     /// Hosts 被彻底锁死或无管理员权限时，一键加速是否自动降级启用 Git 镜像加速
@@ -101,6 +105,8 @@ impl Default for AppConfig {
             selection_https_max_candidates: 2,
             selection_https_timeout: 4.0,
             keep_accel_on_exit: true,
+            startup_enabled: false,
+            service_enabled: false,
             minimize_to_tray: true,
             auto_fallback_git_mirror: true,
             doh_discovery_enabled: true,
@@ -172,10 +178,45 @@ impl AppConfig {
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// 获取可写的数据目录：优先使用 exe 同目录（便携），不可写则降级到 %LOCALAPPDATA%\LanQiao\JSgithub
+const INSTALL_REG_KEY: &str = r"SOFTWARE\LanQiao\JSgithub";
+
+/// 安装版由 MSI 写入 HKLM 标记；便携版无此键。
+pub fn is_installed() -> bool {
+    installed_data_dir().is_some()
+}
+
+pub fn installed_data_dir() -> Option<PathBuf> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let key = hklm
+        .open_subkey_with_flags(INSTALL_REG_KEY, KEY_READ | KEY_WOW64_64KEY)
+        .ok()?;
+    let mode: String = key.get_value("Mode").unwrap_or_default();
+    if !mode.eq_ignore_ascii_case("installed") {
+        return None;
+    }
+    let dir: String = key.get_value("DataDir").ok()?;
+    Some(PathBuf::from(dir))
+}
+
+pub fn program_data_dir() -> PathBuf {
+    std::env::var("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
+        .join("LanQiao")
+        .join("JSgithub")
+}
+
+/// 获取可写的数据目录：安装版用 ProgramData；便携版优先 exe 同目录，不可写则降级 LocalAppData。
 pub fn data_dir() -> PathBuf {
     DATA_DIR
         .get_or_init(|| {
+            if let Some(d) = installed_data_dir() {
+                let _ = fs::create_dir_all(&d);
+                return d;
+            }
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(dir) = exe.parent() {
                     if is_dir_writable(dir) {
@@ -213,13 +254,16 @@ pub fn log_file_path() -> PathBuf {
 }
 
 pub fn load_config() -> AppConfig {
-    let path = config_path();
+    load_config_at(&config_path())
+}
+
+pub fn load_config_at(path: &Path) -> AppConfig {
     if !path.exists() {
         let cfg = AppConfig::default();
-        let _ = save_config(&cfg);
+        let _ = save_config_at(path, &cfg);
         return cfg;
     }
-    match fs::read_to_string(&path) {
+    match fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
             Ok(mut cfg) => {
                 cfg.sanitize();
@@ -228,9 +272,9 @@ pub fn load_config() -> AppConfig {
             Err(e) => {
                 logger::warn(format!("config.json 解析失败（{e}），已备份并回退默认配置"));
                 let broken = path.with_extension("json.broken");
-                let _ = fs::copy(&path, &broken);
+                let _ = fs::copy(path, &broken);
                 let cfg = AppConfig::default();
-                let _ = save_config(&cfg);
+                let _ = save_config_at(path, &cfg);
                 cfg
             }
         },
@@ -242,10 +286,18 @@ pub fn load_config() -> AppConfig {
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
+    save_config_at(&config_path(), cfg)
+}
+
+pub fn save_config_at(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     let mut cloned = cfg.clone();
     cloned.sanitize();
     let json = serde_json::to_string_pretty(&cloned).map_err(|e| e.to_string())?;
-    fileio::safe_write_bytes(&config_path(), json.as_bytes(), true)
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建配置目录失败：{e}"))?;
+    }
+    fileio::safe_write_bytes(path, json.as_bytes(), true)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }

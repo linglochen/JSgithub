@@ -7,7 +7,7 @@ mod win32;
 
 use crate::core::config::{self, AppConfig};
 use crate::core::service::{self, ServiceEvent};
-use crate::core::{download, hosts, link_watch, logger, network, update};
+use crate::core::{download, fileio, git_accel, hosts, link_watch, logger, network, proxy, update, visit_history};
 use crate::state::{AppState, ThemeMode};
 use crate::win32::admin::{self, SingleInstanceGuard};
 use crate::win32::tray::{self, TrayCommand};
@@ -32,25 +32,50 @@ const DEFAULT_LOGICAL_H: f32 = 740.0;
 struct CliArgs {
     elevated: bool,
     action: Option<String>,
+    service: bool,
+    no_gui: bool,
+    config: Option<PathBuf>,
+    candidates: Option<PathBuf>,
 }
 
 fn parse_cli_args() -> CliArgs {
     let args: Vec<String> = std::env::args().collect();
     let mut elevated = false;
     let mut action = None;
+    let mut service = false;
+    let mut no_gui = false;
+    let mut config = None;
+    let mut candidates = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--elevated" => elevated = true,
+            "--service" => service = true,
+            "--no-gui" => no_gui = true,
             "--action" if i + 1 < args.len() => {
                 action = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--config" if i + 1 < args.len() => {
+                config = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--candidates" if i + 1 < args.len() => {
+                candidates = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             _ => {}
         }
         i += 1;
     }
-    CliArgs { elevated, action }
+    CliArgs {
+        elevated,
+        action,
+        service,
+        no_gui,
+        config,
+        candidates,
+    }
 }
 
 fn format_four_ver(v: &str) -> String {
@@ -59,7 +84,7 @@ fn format_four_ver(v: &str) -> String {
         [a, b] => format!("{a}.{b}.0.0"),
         [a, b, c] => format!("{a}.{b}.{c}.0"),
         [a, b, c, d, ..] => format!("{a}.{b}.{c}.{d}"),
-        _ => "1.1.0.1".to_string(),
+        _ => "1.2.0.0".to_string(),
     }
 }
 
@@ -230,6 +255,41 @@ fn sync_logs_if_changed(ui: &MainWindow, state: &Arc<Mutex<AppState>>, force: bo
     }
 }
 
+/// 将连通性报告同步到概览卡片、诊断页与访问记录之外的状态数据。
+fn sync_connectivity_to_ui(ui: &MainWindow, rep: &network::ConnectivityReport) {
+    ui.set_conn_summary(SharedString::from(&rep.summary));
+    ui.set_conn_level(rep.level);
+    ui.set_conn_github(SharedString::from(&rep.github_detail));
+    ui.set_conn_raw(SharedString::from(&rep.raw_detail));
+    ui.set_conn_overall(SharedString::from(&rep.overall));
+    ui.set_conn_proxy(SharedString::from(&rep.proxy_detail));
+    ui.set_conn_time(SharedString::from(&rep.tested_at));
+    let rows: Vec<ConnLink> = rep
+        .links
+        .iter()
+        .map(|l| ConnLink {
+            domain: SharedString::from(&l.domain),
+            detail: SharedString::from(&l.detail),
+            ok: l.ok,
+        })
+        .collect();
+    ui.set_conn_links(ModelRc::new(VecModel::from(rows)));
+}
+
+fn set_visit_rows(ui: &MainWindow, entries: &[visit_history::VisitEntry]) {
+    let rows: Vec<VisitRow> = entries
+        .iter()
+        .map(|e| VisitRow {
+            time: SharedString::from(&e.time),
+            browser: SharedString::from(&e.browser),
+            title: SharedString::from(&e.title),
+            url: SharedString::from(&e.url),
+            visits: SharedString::from(e.visits.to_string()),
+        })
+        .collect();
+    ui.set_visit_rows(ModelRc::new(VecModel::from(rows)));
+}
+
 fn sync_settings_to_ui(ui: &MainWindow, cfg: &AppConfig) {
     ui.set_cfg_auto_update(cfg.auto_update_on_enable);
     ui.set_cfg_auto_check_update(cfg.auto_check_update_on_start);
@@ -243,6 +303,8 @@ fn sync_settings_to_ui(ui: &MainWindow, cfg: &AppConfig) {
     ui.set_cfg_keep_on_exit(cfg.keep_accel_on_exit);
     ui.set_cfg_min_to_tray(cfg.minimize_to_tray);
     ui.set_cfg_auto_fallback_git(cfg.auto_fallback_git_mirror);
+    ui.set_cfg_startup(cfg.startup_enabled);
+    ui.set_cfg_service(cfg.service_enabled);
     ui.set_cfg_link_watch(cfg.link_watch_enabled);
     ui.set_cfg_link_interval_str(SharedString::from(cfg.link_watch_interval_ms.to_string()));
     ui.set_cfg_link_timeout_str(SharedString::from(cfg.link_watch_timeout_ms.to_string()));
@@ -389,6 +451,11 @@ fn dispatch_enable(
     let cancel = cancel.clone();
     std::thread::spawn(move || {
         service::run_enable_accel(&tx, &cfg, &cancel, silent);
+        // 手动重新优选/一键加速完成后，自动对新的 hosts 链路做一次端到端测速并刷新实测状态。
+        if !cancel.load(Ordering::Acquire) {
+            let report = network::run_connectivity_test();
+            let _ = tx.send(ServiceEvent::ConnectivityDone(report));
+        }
     });
 }
 
@@ -504,8 +571,184 @@ fn perform_clean_exit(
     let _ = slint::quit_event_loop();
 }
 
+fn refresh_service_status(ui: &MainWindow) -> win32::service::ServiceState {
+    let st = win32::service::status();
+    ui.set_service_status(SharedString::from(st.label()));
+    st
+}
+
+fn set_service_flag(state: &Arc<Mutex<AppState>>, enabled: bool) -> Result<(), String> {
+    let cfg = {
+        let mut s = state.lock().unwrap();
+        s.config.service_enabled = enabled;
+        s.config.clone()
+    };
+    config::save_config(&cfg)
+}
+
+fn apply_startup_setting(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    enabled: bool,
+) -> Result<(), String> {
+    match win32::startup::set_enabled(enabled) {
+        Ok(()) => {
+            let cfg = {
+                let mut s = state.lock().unwrap();
+                s.config.startup_enabled = enabled;
+                s.config.clone()
+            };
+            config::save_config(&cfg)?;
+            ui.set_cfg_startup(enabled);
+            ui.set_status_is_error(false);
+            ui.set_status_bar_text(SharedString::from(if enabled {
+                "已开启开机启动（当前用户）"
+            } else {
+                "已关闭开机启动并删除启动项"
+            }));
+            Ok(())
+        }
+        Err(e) => {
+            ui.set_cfg_startup(!enabled);
+            ui.set_status_is_error(true);
+            ui.set_status_bar_text(SharedString::from(format!("开机启动设置失败：{e}")));
+            Err(e)
+        }
+    }
+}
+
+fn apply_service_setting(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    enabled: bool,
+) -> Result<(), String> {
+    ui.set_service_busy(true);
+    ui.set_status_is_error(false);
+    ui.set_status_bar_text(SharedString::from(if enabled {
+        "正在安装并启动 GithubJS 守护服务…"
+    } else {
+        "正在停止并删除 GithubJS 守护服务…"
+    }));
+
+    let result = if enabled {
+        let prep = set_service_flag(state, true);
+        if let Err(e) = prep {
+            ui.set_service_busy(false);
+            return Err(e);
+        }
+        let installed = win32::service::install(&config::config_path(), &hosts::candidate_path());
+        if installed.is_err() {
+            let _ = set_service_flag(state, false);
+        }
+        installed
+    } else {
+        let removed = win32::service::uninstall();
+        if removed.is_ok() {
+            let _ = set_service_flag(state, false);
+            let data_dir = config::data_dir();
+            for name in ["service.log", "service_status.json", "service_boot_error.log"] {
+                let _ = fileio::force_remove_file(&data_dir.join(name));
+            }
+        }
+        removed
+    };
+
+    ui.set_service_busy(false);
+    let st = refresh_service_status(ui);
+    ui.set_cfg_service(st.is_running());
+    match result {
+        Ok(msg) => {
+            logger::info(&msg);
+            ui.set_status_is_error(false);
+            ui.set_status_bar_text(SharedString::from(msg));
+            Ok(())
+        }
+        Err(e) => {
+            logger::error(&e);
+            ui.set_status_is_error(true);
+            ui.set_status_bar_text(SharedString::from(format!("服务操作失败：{e}")));
+            Err(e)
+        }
+    }
+}
+
+fn run_uninstall_cleanup() -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Err(e) = win32::startup::set_enabled(false) {
+        notes.push(format!("启动项：{e}"));
+    }
+    match win32::service::uninstall() {
+        Ok(msg) => notes.push(msg),
+        Err(e) => notes.push(format!("服务：{e}")),
+    }
+    let cfg = config::load_config();
+    if admin::is_admin() && hosts::restore_from_backup().is_ok() {
+        notes.push("hosts 已还原".to_string());
+    }
+    if git_accel::find_git().is_some() {
+        let _ = git_accel::disable(&cfg);
+        if proxy::git_proxy_is_enabled() {
+            let _ = proxy::toggle_git_proxy();
+        }
+        if git_accel::git_tuning_is_enabled() {
+            let _ = git_accel::toggle_git_tuning();
+        }
+        notes.push("Git 配置已还原".to_string());
+    }
+
+    let installed = config::is_installed();
+    let data_dir = config::data_dir();
+    let names = [
+        "config.json",
+        "config.json.broken",
+        "github_hosts.txt",
+        "app.log",
+        "service.log",
+        "service_status.json",
+        "git_mirror_backup.json",
+        "git_tuning_backup.json",
+        "git_proxy_backup.json",
+        "visit_history.json",
+    ];
+    for name in names {
+        let _ = fileio::force_remove_file(&data_dir.join(name));
+    }
+    if installed {
+        let _ = std::fs::remove_dir_all(config::program_data_dir());
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let portable_dir = std::path::PathBuf::from(local).join("LanQiao").join("JSgithub");
+        if portable_dir != data_dir {
+            let _ = std::fs::remove_dir_all(portable_dir);
+        }
+    }
+    notes.push("程序数据与备份已清理".to_string());
+    notes
+}
+
 fn main() {
     let cli = parse_cli_args();
+    let _ = cli.no_gui;
+
+    if cli.service {
+        let cfg_path = cli.config.unwrap_or_else(config::config_path);
+        let cand_path = cli.candidates.unwrap_or_else(hosts::candidate_path);
+        if let Err(e) = core::service_runtime::run(cfg_path, cand_path) {
+            let data = config::data_dir();
+            let _ = std::fs::create_dir_all(&data);
+            let _ = std::fs::write(data.join("service_boot_error.log"), e);
+        }
+        return;
+    }
+
+    if cli.action.as_deref() == Some("uninstall-cleanup") {
+        let notes = run_uninstall_cleanup();
+        let _ = std::fs::write(
+            std::env::temp_dir().join("JSgithub-uninstall.log"),
+            notes.join("\r\n"),
+        );
+        return;
+    }
 
     let Some(guard) = SingleInstanceGuard::acquire(cli.elevated) else {
         admin::activate_existing_window(config::APP_TITLE);
@@ -551,6 +794,25 @@ fn main() {
     sync_columns_to_ui(&ui, &app_state);
     sync_table_to_ui(&ui, &app_state);
     sync_logs_if_changed(&ui, &app_state, true);
+
+    // --- 系统集成状态校正：启动项指向当前 exe；管理员下确保服务与配置一致 ---
+    let _ = win32::startup::reconcile(cfg.startup_enabled);
+    if is_adm {
+        if cfg.service_enabled {
+            match win32::service::install(&config::config_path(), &hosts::candidate_path()) {
+                Ok(msg) => logger::info(msg),
+                Err(e) => logger::warn(format!("启动时校正 GithubJS 服务失败：{e}")),
+            }
+        } else if win32::service::is_installed() {
+            match win32::service::uninstall() {
+                Ok(msg) => logger::info(format!("配置为关闭，已清理残留服务：{msg}")),
+                Err(e) => logger::warn(format!("清理残留 GithubJS 服务失败：{e}")),
+            }
+        }
+    }
+    let st = refresh_service_status(&ui);
+    ui.set_cfg_service(st.is_running());
+    ui.set_cfg_startup(win32::startup::is_enabled());
 
     if let Some((pw, ph, x, y)) =
         winpos::compute_startup_geometry(DEFAULT_LOGICAL_W, DEFAULT_LOGICAL_H)
@@ -657,6 +919,131 @@ fn main() {
             std::thread::spawn(move || service::run_connectivity(&tx, &cfg));
         });
     }
+    // --- 管理员入口按钮 ---
+    {
+        let state = app_state.clone();
+        let guard_ref = single_guard.clone();
+        let ui_w = ui.as_weak();
+        ui.on_admin_button_clicked(move || {
+            if state.lock().unwrap().is_admin {
+                return;
+            }
+            if let Ok(mut g) = guard_ref.lock() {
+                *g = None;
+            }
+            match admin::relaunch_as_admin("admin") {
+                Ok(()) => {
+                    logger::info("已发起 UAC 提权重启（管理员入口）");
+                    tray::stop();
+                    let _ = slint::quit_event_loop();
+                }
+                Err(e) => {
+                    if let Ok(mut g) = guard_ref.lock() {
+                        *g = SingleInstanceGuard::acquire(false);
+                    }
+                    logger::warn(&e);
+                    if let Some(ui) = ui_w.upgrade() {
+                        ui.set_status_is_error(true);
+                        ui.set_status_bar_text(SharedString::from(e));
+                    }
+                }
+            }
+        });
+    }
+
+    // --- 浏览器 GitHub 访问记录 ---
+    {
+        let ui_w = ui.as_weak();
+        ui.on_visit_refresh_clicked(move || {
+            let ui_w = ui_w.clone();
+            std::thread::spawn(move || {
+                let result = visit_history::refresh();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = ui_w.upgrade() {
+                        set_visit_rows(&ui, &result.entries);
+                        ui.set_visit_summary(SharedString::from(&result.summary));
+                    }
+                });
+            });
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_visit_clear_clicked(move || {
+            let _ = visit_history::clear();
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_visit_rows(ModelRc::new(VecModel::from(Vec::<VisitRow>::new())));
+                ui.set_visit_summary(SharedString::from("已清空本机访问记录缓存（浏览器历史不受影响）"));
+            }
+        });
+    }
+    {
+        ui.on_visit_open_clicked(move |url| {
+            let _ = admin::open_shell(&url);
+        });
+    }
+
+    // --- 开机启动开关 ---
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_startup_toggle_clicked(move |enabled| {
+            if let Some(ui) = ui_w.upgrade() {
+                let _ = apply_startup_setting(&ui, &state, enabled);
+            }
+        });
+    }
+
+    // --- GithubJS 守护服务开关 ---
+    {
+        let state = app_state.clone();
+        let guard_ref = single_guard.clone();
+        let ui_w = ui.as_weak();
+        ui.on_service_toggle_clicked(move |enabled| {
+            let Some(ui) = ui_w.upgrade() else { return };
+            if state.lock().unwrap().is_admin {
+                let _ = apply_service_setting(&ui, &state, enabled);
+                return;
+            }
+            let action = if enabled { "service-on" } else { "service-off" };
+            state.lock().unwrap().pending_elevate_action = action.to_string();
+            ui.set_cfg_service(!enabled);
+            if let Ok(mut g) = guard_ref.lock() {
+                *g = None;
+            }
+            match admin::relaunch_as_admin(action) {
+                Ok(()) => {
+                    logger::info(format!("已发起 UAC 提权重启（服务动作：{action}）"));
+                    tray::stop();
+                    let _ = slint::quit_event_loop();
+                }
+                Err(e) => {
+                    if let Ok(mut g) = guard_ref.lock() {
+                        *g = SingleInstanceGuard::acquire(false);
+                    }
+                    logger::warn(&e);
+                    ui.set_cfg_service(!enabled);
+                    ui.set_status_is_error(true);
+                    ui.set_status_bar_text(SharedString::from(e));
+                }
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_service_refresh_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                let st = refresh_service_status(&ui);
+                ui.set_cfg_service(st.is_running());
+                ui.set_status_is_error(false);
+                ui.set_status_bar_text(SharedString::from(format!(
+                    "GithubJS 服务状态：{}",
+                    st.label()
+                )));
+            }
+        });
+    }
+
     {
         let cancel = cancel_token.clone();
         let ui_w = ui.as_weak();
@@ -1615,13 +2002,7 @@ fn main() {
                             sync_table_to_ui(&ui, &state);
                         }
                         ServiceEvent::ConnectivityDone(rep) => {
-                            ui.set_conn_summary(SharedString::from(&rep.summary));
-                            ui.set_conn_level(rep.level);
-                            ui.set_conn_github(SharedString::from(&rep.github_detail));
-                            ui.set_conn_raw(SharedString::from(&rep.raw_detail));
-                            ui.set_conn_overall(SharedString::from(&rep.overall));
-                            ui.set_conn_proxy(SharedString::from(&rep.proxy_detail));
-                            ui.set_conn_time(SharedString::from(&rep.tested_at));
+                            sync_connectivity_to_ui(&ui, &rep);
                             state.lock().unwrap().connectivity = rep;
                         }
                         ServiceEvent::DownloadMirrorsDone(res) => {
@@ -1792,6 +2173,72 @@ fn main() {
                             logger::info(format!(
                                 "实时链路切换完成：{domain} {from} -> {to}（{latency_ms} ms）"
                             ));
+                        }
+                        ServiceEvent::LinkSpeed {
+                            domain,
+                            ip,
+                            speed_kbps,
+                            latency_ms,
+                            reason,
+                        } => {
+                            let report = {
+                                let mut s = state.lock().unwrap();
+                                s.speed_cache.insert(
+                                    (ip.clone(), domain.clone()),
+                                    network::SpeedResult {
+                                        speed_kbps,
+                                        latency_ms,
+                                        bytes: 0,
+                                        elapsed_ms: 0,
+                                        reason: reason.clone(),
+                                    },
+                                );
+                                s.rebuild_visible_rows();
+                                let detail = match speed_kbps {
+                                    Some(kbps) => format!(
+                                        "{ip} (hosts) · {}ms · {}",
+                                        latency_ms.unwrap_or(0),
+                                        network::SpeedResult::format_speed(kbps)
+                                    ),
+                                    None => format!(
+                                        "{ip} (hosts) 不可达（{}）",
+                                        reason.clone().unwrap_or_else(|| "超时".to_string())
+                                    ),
+                                };
+                                let now = chrono::Local::now()
+                                    .format("%Y-%m-%d %H:%M:%S")
+                                    .to_string();
+                                if let Some(link) = s
+                                    .connectivity
+                                    .links
+                                    .iter_mut()
+                                    .find(|l| l.domain == domain)
+                                {
+                                    link.ok = speed_kbps.is_some();
+                                    link.detail = detail;
+                                }
+                                s.connectivity.tested_at = now;
+                                s.connectivity.recompute_summary();
+                                s.connectivity.clone()
+                            };
+                            sync_table_to_ui(&ui, &state);
+                            sync_connectivity_to_ui(&ui, &report);
+                            if let Some(kbps) = speed_kbps {
+                                ui.set_status_is_error(false);
+                                ui.set_status_bar_text(SharedString::from(format!(
+                                    "切换后测速：{domain}（{ip}）{} / {} ms · {}",
+                                    network::SpeedResult::format_speed(kbps),
+                                    latency_ms.unwrap_or(0),
+                                    report.tested_at
+                                )));
+                            } else {
+                                ui.set_status_is_error(true);
+                                ui.set_status_bar_text(SharedString::from(format!(
+                                    "切换后测速失败：{domain}（{ip}）{} · {}",
+                                    reason.unwrap_or_else(|| "超时".to_string()),
+                                    report.tested_at
+                                )));
+                            }
                         }
                         ServiceEvent::LinkWatchNotice { level, message } => {
                             ui.set_status_is_error(level >= 2);
@@ -2001,6 +2448,12 @@ fn main() {
                         dispatch_disable_or_restore(&ui, &state, &tx, &cancel, &act)
                     }
                     "clean" => dispatch_cleanup_temps(&ui, &state, &tx, &cancel),
+                    "service-on" => {
+                        let _ = apply_service_setting(&ui, &state, true);
+                    }
+                    "service-off" => {
+                        let _ = apply_service_setting(&ui, &state, false);
+                    }
                     _ => {}
                 }
             },
@@ -2015,13 +2468,14 @@ fn main() {
         link_watch::spawn(tx, move || {
             let s = state.lock().unwrap();
             link_watch::WatchInput {
-                enabled: s.config.link_watch_enabled,
+                enabled: s.config.link_watch_enabled && !win32::service::is_running(),
                 interval_ms: s.config.link_watch_interval_ms as u64,
                 timeout_ms: s.config.link_watch_timeout_ms as u64,
                 strict_tls: s.config.strict_tls_verify,
                 tls_fallback: s.config.tls_failure_fallback,
                 is_admin: s.is_admin,
                 candidates: s.raw_pairs.clone(),
+                test_timeout_secs: s.config.test_timeout_secs,
             }
         });
     }

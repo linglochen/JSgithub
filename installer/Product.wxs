@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="JSgithub"
+           Manufacturer="LanQiao"
+           Version="$(var.ProductVersion)"
+           Language="2052"
+           UpgradeCode="19BBE40C-7738-4A62-B88C-DA786135A0B2"
+           Scope="perMachine"
+           Codepage="936"
+           Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 JSgithub，请先卸载后再安装。" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="JSgithub" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuDir" Name="JSgithub" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DATADIR" Name="LanQiao">
+        <Directory Id="COMPANYDATADIR" Name="JSgithub">
+          <Component Id="DataDirComponent" Guid="51A4A119-718E-47E0-ACB4-4568B19C10C9">
+            <CreateFolder>
+              <util:PermissionEx User="Users" GenericAll="yes" />
+            </CreateFolder>
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="JSgithub" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentGroupRef Id="InstallState" />
+      <ComponentRef Id="DataDirComponent" />
+    </Feature>
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="2E44BA3F-F2DA-4C81-81CF-5280367C9B1E">
+        <File Id="JSgithubExe"
+              Source="$(var.SourceDir)\JSgithub.exe"
+              KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="ProgramMenuDir"
+                    Name="JSgithub"
+                    Description="GitHub 加速器"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Advertise="yes" />
+          <Shortcut Id="DesktopShortcut"
+                    Directory="DesktopFolder"
+                    Name="JSgithub"
+                    Description="GitHub 加速器"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Advertise="yes" />
+        </File>
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="InstallState" Directory="INSTALLFOLDER">
+      <Component Id="InstallMarker" Guid="F3D76BC7-4F4D-44B8-8002-76897660BE89">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\LanQiao\JSgithub">
+          <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+          <RegistryValue Name="DataDir" Type="string" Value="[COMPANYDATADIR]" />
+          <RegistryValue Name="Mode" Type="string" Value="installed" />
+          <RegistryValue Name="Version" Type="string" Value="$(var.ProductVersion)" KeyPath="yes" />
+        </RegistryKey>
+        <ServiceControl Id="GithubJSServiceControl"
+                        Name="GithubJS"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <util:CloseApplication Id="CloseJSgithub"
+                           Target="JSgithub.exe"
+                           CloseMessage="yes"
+                           ElevatedCloseMessage="yes"
+                           RebootPrompt="no"
+                           PromptToContinue="no" />
+
+    <CustomAction Id="UninstallCleanup"
+                  FileRef="JSgithubExe"
+                  ExeCommand="--elevated --no-gui --action uninstall-cleanup"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="UninstallCleanup" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

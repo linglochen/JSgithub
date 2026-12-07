@@ -1,6 +1,6 @@
 [package]
 name = "jsgithub"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "JSgithub — Windows GitHub 加速器（Rust + Slint），鸣谢 898838605/GitHubAccelerator"
 authors = ["岚乔"]
@@ -17,6 +17,7 @@ ureq = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
 rustls-pki-types = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [build-dependencies]
 slint-build = "1.19.0"

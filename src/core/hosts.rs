@@ -334,7 +334,71 @@ pub fn read_hosts_bytes() -> Result<Vec<u8>, String> {
 }
 
 pub fn write_hosts_bytes(data: &[u8]) -> Result<fileio::SafeWriteOutcome, fileio::SafeWriteError> {
+    let _cross_process = CrossProcessHostsLock::acquire(10_000)
+        .ok_or_else(|| fileio::SafeWriteError::Io("等待 hosts 跨进程写锁超时".to_string()))?;
     fileio::safe_write_bytes(Path::new(HOSTS_PATH), data, true)
+}
+
+/// 跨进程 hosts 写锁：GUI 与 SYSTEM 服务分别在不同会话，Local 命名空间无法互斥，
+/// 因此使用 Global 命名互斥量；管理员/SYSTEM 均具备创建权限。
+struct CrossProcessHostsLock {
+    #[cfg(windows)]
+    handle: usize,
+}
+
+impl CrossProcessHostsLock {
+    #[cfg(windows)]
+    fn acquire(timeout_ms: u32) -> Option<Self> {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateMutexW(attrs: *const u8, owner: i32, name: *const u16) -> usize;
+            fn WaitForSingleObject(handle: usize, ms: u32) -> u32;
+            fn CloseHandle(handle: usize) -> i32;
+        }
+
+        let wide: Vec<u16> = OsStr::new(r"Global\LanQiao.JSgithub.HostsWrite.v1")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        if handle == 0 {
+            return None;
+        }
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_ABANDONED: u32 = 0x80;
+        let rc = unsafe { WaitForSingleObject(handle, timeout_ms) };
+        if rc == WAIT_OBJECT_0 || rc == WAIT_ABANDONED {
+            Some(Self { handle })
+        } else {
+            unsafe {
+                CloseHandle(handle);
+            }
+            None
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn acquire(_timeout_ms: u32) -> Option<Self> {
+        Some(Self {})
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CrossProcessHostsLock {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn ReleaseMutex(handle: usize) -> i32;
+            fn CloseHandle(handle: usize) -> i32;
+        }
+        unsafe {
+            ReleaseMutex(self.handle);
+            CloseHandle(self.handle);
+        }
+    }
 }
 
 pub fn count_accel_entries() -> usize {
@@ -601,7 +665,15 @@ pub fn load_candidate_pairs() -> Result<Vec<(String, String)>, String> {
             .map_err(|e| format!("生成候选模板失败：{e}"))?;
         logger::info(format!("已自动生成默认候选清单：{}", path.display()));
     }
-    let text = fs::read_to_string(&path).map_err(|e| format!("读取候选清单失败：{e}"))?;
+    load_candidate_pairs_at(&path)
+}
+
+/// 服务模式按显式路径读取候选清单；文件缺失时返回空列表，不生成模板。
+pub fn load_candidate_pairs_at(path: &Path) -> Result<Vec<(String, String)>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("读取候选清单失败：{e}"))?;
     Ok(parse_pairs(&text))
 }
 

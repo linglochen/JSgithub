@@ -81,6 +81,13 @@ pub struct TlsCheckResult {
     pub https_ms: Option<u32>,
 }
 
+#[derive(Clone, Debug)]
+pub struct LinkCheck {
+    pub domain: String,
+    pub detail: String,
+    pub ok: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ConnectivityReport {
     pub summary: String,
@@ -90,6 +97,42 @@ pub struct ConnectivityReport {
     pub overall: String,
     pub proxy_detail: String,
     pub tested_at: String,
+    pub proxy_enabled: bool,
+    pub links: Vec<LinkCheck>,
+}
+
+impl ConnectivityReport {
+    /// 根据各链路结果重算总体结论；自动切换后只更新单条链路时复用。
+    pub fn recompute_summary(&mut self) {
+        let total = self.links.len();
+        let ok = self.links.iter().filter(|l| l.ok).count();
+        let failed: Vec<&str> = self
+            .links
+            .iter()
+            .filter(|l| !l.ok)
+            .map(|l| l.domain.as_str())
+            .collect();
+        if total == 0 {
+            return;
+        }
+        if ok == total {
+            self.level = 1;
+            self.summary = "访问畅通".to_string();
+            self.overall = format!("{total} 条核心链路均正常");
+        } else if ok > 0 {
+            self.level = 2;
+            self.summary = "部分链路受限".to_string();
+            self.overall = format!("{ok}/{total} 条正常，受限：{}", failed.join("、"));
+        } else {
+            self.level = 3;
+            self.summary = "无法直连".to_string();
+            self.overall = if self.proxy_enabled {
+                "检测到系统代理，可改用 Git 代理或镜像".to_string()
+            } else {
+                "可点击一键开启加速或切换 Git 镜像".to_string()
+            };
+        }
+    }
 }
 
 fn tls_client_config() -> Arc<ClientConfig> {
@@ -891,76 +934,89 @@ pub fn resolve_system_ip(domain: &str) -> Result<String, String> {
 }
 
 /// 端到端连通性与真实下行速度诊断
+///
+/// 主站与资源链路并发实测，固定顺序返回 5 条结果；单条最长 4 秒，整体耗时不变。
 pub fn run_connectivity_test() -> ConnectivityReport {
-    let now = chrono::Local::now().format("%H:%M:%S").to_string();
+    const LINKS: &[&str] = &[
+        "github.com",
+        "api.github.com",
+        "raw.githubusercontent.com",
+        "codeload.github.com",
+        "github.githubassets.com",
+    ];
+
+    let now = chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
     let pinfo = proxy::detect_and_verify();
     let proxy_detail = pinfo.describe();
 
-    let test_one = |domain: &str| -> (bool, String) {
-        let hosts_ip = hosts::find_hosts_ip(domain);
-        let resolved_ip = hosts_ip.clone().or_else(|| resolve_system_ip(domain).ok());
-        let Some(ip) = resolved_ip else {
-            return (false, "DNS 解析失败".to_string());
-        };
-        let src_tag = if hosts_ip.is_some() { "hosts" } else { "DNS" };
-        let sp = measure_real_speed(domain, &ip, 4.0);
-        if let Some(kbps) = sp.speed_kbps {
-            (
-                true,
-                format!(
-                    "{ip} ({src_tag}) · {}ms · {}",
-                    sp.latency_ms.unwrap_or(0),
-                    SpeedResult::format_speed(kbps)
-                ),
-            )
-        } else {
-            (
-                false,
-                format!(
-                    "{ip} ({src_tag}) 不可达（{}）",
-                    sp.reason.unwrap_or_else(|| REASON_FAILED.to_string())
-                ),
-            )
-        }
+    let links: Vec<LinkCheck> = std::thread::scope(|scope| {
+        let handles: Vec<_> = LINKS
+            .iter()
+            .map(|domain| {
+                scope.spawn(move || {
+                    let domain = *domain;
+                    let hosts_ip = hosts::find_hosts_ip(domain);
+                    let resolved_ip = hosts_ip.clone().or_else(|| resolve_system_ip(domain).ok());
+                    let Some(ip) = resolved_ip else {
+                        return LinkCheck {
+                            domain: domain.to_string(),
+                            detail: "DNS 解析失败".to_string(),
+                            ok: false,
+                        };
+                    };
+                    let src_tag = if hosts_ip.is_some() { "hosts" } else { "DNS" };
+                    let sp = measure_real_speed(domain, &ip, 4.0);
+                    match sp.speed_kbps {
+                        Some(kbps) => LinkCheck {
+                            domain: domain.to_string(),
+                            detail: format!(
+                                "{ip} ({src_tag}) · {}ms · {}",
+                                sp.latency_ms.unwrap_or(0),
+                                SpeedResult::format_speed(kbps)
+                            ),
+                            ok: true,
+                        },
+                        None => LinkCheck {
+                            domain: domain.to_string(),
+                            detail: format!(
+                                "{ip} ({src_tag}) 不可达（{}）",
+                                sp.reason.unwrap_or_else(|| REASON_FAILED.to_string())
+                            ),
+                            ok: false,
+                        },
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    let detail_of = |domain: &str| {
+        links
+            .iter()
+            .find(|l| l.domain == domain)
+            .map(|l| l.detail.clone())
+            .unwrap_or_else(|| "—".to_string())
     };
+    let gh_detail = detail_of("github.com");
+    let raw_detail = detail_of("raw.githubusercontent.com");
 
-    let (gh_ok, gh_text) = test_one("github.com");
-    let (raw_ok, raw_text) = test_one("raw.githubusercontent.com");
-
-    let (level, summary, overall) = match (gh_ok, raw_ok) {
-        (true, true) => (
-            1,
-            "访问畅通".to_string(),
-            "主站与静态资源均正常".to_string(),
-        ),
-        (true, false) => (
-            2,
-            "主站可达，资源受限".to_string(),
-            "github.com 正常，raw 受限".to_string(),
-        ),
-        (false, true) => (
-            2,
-            "资源可达，主站受限".to_string(),
-            "raw 正常，github.com 受限".to_string(),
-        ),
-        (false, false) => (
-            3,
-            "无法直连".to_string(),
-            if pinfo.enabled {
-                "检测到系统代理，可改用 Git 代理或镜像".to_string()
-            } else {
-                "可点击一键开启加速或切换 Git 镜像".to_string()
-            },
-        ),
-    };
-
-    ConnectivityReport {
-        summary,
-        level,
-        github_detail: gh_text,
-        raw_detail: raw_text,
-        overall,
+    let mut report = ConnectivityReport {
+        summary: String::new(),
+        level: 0,
+        github_detail: gh_detail,
+        raw_detail,
+        overall: String::new(),
         proxy_detail,
         tested_at: now,
-    }
+        proxy_enabled: pinfo.enabled,
+        links,
+    };
+    report.recompute_summary();
+    report
 }

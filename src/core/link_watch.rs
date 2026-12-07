@@ -57,12 +57,13 @@ pub struct WatchInput {
     pub tls_fallback: bool,
     pub is_admin: bool,
     pub candidates: Vec<(String, String)>,
+    pub test_timeout_secs: f64,
 }
 
 /// 启动常驻守护线程；`snapshot` 每次只短暂持锁读取配置与候选。
-pub fn spawn<F>(tx: Sender<ServiceEvent>, snapshot: F)
+pub fn spawn<F>(tx: Sender<ServiceEvent>, mut snapshot: F) -> thread::JoinHandle<()>
 where
-    F: Fn() -> WatchInput + Send + 'static,
+    F: FnMut() -> WatchInput + Send + 'static,
 {
     thread::spawn(move || {
         set_low_priority();
@@ -159,6 +160,25 @@ where
                                         to: new_ip.clone(),
                                         latency_ms,
                                     });
+                                    // 切换完成后异步测一次真实下行速度，不阻塞守护循环
+                                    let speed_tx = tx.clone();
+                                    let speed_domain = domain.clone();
+                                    let speed_ip = new_ip.clone();
+                                    let timeout = input.test_timeout_secs;
+                                    thread::spawn(move || {
+                                        let sp = network::measure_real_speed(
+                                            &speed_domain,
+                                            &speed_ip,
+                                            timeout,
+                                        );
+                                        let _ = speed_tx.send(ServiceEvent::LinkSpeed {
+                                            domain: speed_domain,
+                                            ip: speed_ip,
+                                            speed_kbps: sp.speed_kbps,
+                                            latency_ms: sp.latency_ms,
+                                            reason: sp.reason,
+                                        });
+                                    });
                                 }
                                 Err(e) => {
                                     retry_after.insert(domain.clone(), Instant::now());
@@ -195,7 +215,7 @@ where
             }
         }
         logger::info("实时链路守护已停止");
-    });
+    })
 }
 
 fn probe_active(

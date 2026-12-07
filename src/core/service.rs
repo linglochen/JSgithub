@@ -61,6 +61,14 @@ pub enum ServiceEvent {
         level: i32,
         message: String,
     },
+    /// 链路切换后的真实下行测速结果
+    LinkSpeed {
+        domain: String,
+        ip: String,
+        speed_kbps: Option<f64>,
+        latency_ms: Option<u32>,
+        reason: Option<String>,
+    },
 }
 
 fn send_progress(tx: &Sender<ServiceEvent>, text: impl Into<String>, done: usize, total: usize) {
@@ -515,27 +523,73 @@ pub fn try_degraded_git_mirror(
 }
 
 pub fn run_disable_or_restore(tx: &Sender<ServiceEvent>, cfg: &config::AppConfig) {
-    send_progress(tx, "正在还原原始 hosts 并刷新 DNS…", 0, 0);
+    let mut notes: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+
+    send_progress(tx, "正在还原原始 hosts 并刷新 DNS…", 0, 4);
     let (cleaned, _) = hosts::cleanup_all_stale_temps();
     match hosts::restore_from_backup() {
-        Ok(mut msg) => {
-            if cleaned > 0 {
-                msg.push_str(&format!("（同时清理了 {cleaned} 个残留临时文件）"));
-            }
-            emit_engine_snapshot(tx, cfg, false);
-            let _ = tx.send(ServiceEvent::OpFinished {
-                ok: true,
-                degraded: false,
-                message: msg,
-                toast: true,
-            });
-        }
+        Ok(msg) => notes.push(msg),
         Err(e) => {
             logger::error(&e);
-            let _ = hosts::cleanup_all_stale_temps();
-            emit_engine_snapshot(tx, cfg, false);
-            finish_error(tx, e);
+            failed.push(format!("hosts：{e}"));
         }
+    }
+
+    send_progress(tx, "正在还原 Git 镜像配置…", 1, 4);
+    if git_accel::find_git().is_some() {
+        match git_accel::disable(cfg) {
+            Ok(msg) => notes.push(msg),
+            Err(e) => failed.push(format!("Git 镜像：{e}")),
+        }
+    }
+
+    send_progress(tx, "正在还原 Git 代理配置…", 2, 4);
+    if proxy::git_proxy_is_enabled() {
+        match proxy::toggle_git_proxy() {
+            Ok((_, msg)) => notes.push(msg),
+            Err(e) => failed.push(format!("Git 代理：{e}")),
+        }
+    }
+
+    send_progress(tx, "正在还原 Git 传输调优…", 3, 4);
+    if git_accel::git_tuning_is_enabled() {
+        match git_accel::toggle_git_tuning() {
+            Ok((_, msg)) => notes.push(msg),
+            Err(e) => failed.push(format!("Git 调优：{e}")),
+        }
+    }
+
+    let _ = hosts::cleanup_all_stale_temps();
+    emit_engine_snapshot(tx, cfg, false);
+    if failed.is_empty() {
+        let mut msg = "已停用加速并还原全部配置".to_string();
+        if cleaned > 0 {
+            msg.push_str(&format!("（同时清理了 {cleaned} 个残留临时文件）"));
+        }
+        if !notes.is_empty() {
+            msg.push_str("：");
+            msg.push_str(&notes.join("；"));
+        }
+        logger::info(&msg);
+        let _ = tx.send(ServiceEvent::OpFinished {
+            ok: true,
+            degraded: false,
+            message: msg,
+            toast: true,
+        });
+    } else {
+        let msg = format!(
+            "部分配置还原失败：{}（hosts 已按备份处理）",
+            failed.join("；")
+        );
+        logger::error(&msg);
+        let _ = tx.send(ServiceEvent::OpFinished {
+            ok: false,
+            degraded: !failed.iter().any(|f| f.starts_with("hosts")),
+            message: msg,
+            toast: true,
+        });
     }
 }
 
@@ -665,9 +719,15 @@ pub fn run_test_real_speeds(
 pub fn run_connectivity(tx: &Sender<ServiceEvent>, cfg: &config::AppConfig) {
     send_progress(tx, "正在测试 GitHub 连通性与代理环境…", 0, 0);
     let report = network::run_connectivity_test();
+    let detail = report
+        .links
+        .iter()
+        .map(|l| format!("{}={}", l.domain, l.detail))
+        .collect::<Vec<_>>()
+        .join(" | ");
     logger::info(format!(
-        "连通性诊断：{} | github={} | raw={} | 代理={}",
-        report.summary, report.github_detail, report.raw_detail, report.proxy_detail
+        "连通性诊断：{}（{}）| {}",
+        report.summary, report.tested_at, detail
     ));
     let summary = report.summary.clone();
     let ok = report.level <= 2;

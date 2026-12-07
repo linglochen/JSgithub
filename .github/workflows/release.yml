@@ -21,11 +21,36 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup WiX
+        shell: pwsh
+        run: |
+          dotnet tool install wix --version 5.0.2 --tool-path .wix
+          .\.wix\wix.exe extension add -g WixToolset.Util.wixext/5.0.2
+          .\.wix\wix.exe extension add -g WixToolset.BootstrapperApplications.wixext/5.0.2
+
       - name: Build release
         run: cargo build --release --locked
+
+      - name: Build MSI and setup
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          New-Item -ItemType Directory -Force target\wix | Out-Null
+          .\.wix\wix.exe build installer\Product.wxs -arch x64 `
+            -d SourceDir=target\release -d ProductVersion=$v `
+            -ext WixToolset.Util.wixext `
+            -o "target\wix\JSgithub-$v.msi"
+          .\.wix\wix.exe build installer\Bundle.wxs -arch x64 `
+            -d MsiPath="target\wix\JSgithub-$v.msi" -d ProductVersion=$v `
+            -d IconPath=assets\lanqiao.ico `
+            -ext WixToolset.BootstrapperApplications.wixext `
+            -o "target\wix\JSgithub-$v-setup.exe"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/JSgithub.exe
+          files: |
+            target/release/JSgithub.exe
+            target/wix/JSgithub-*-setup.exe
+            target/wix/JSgithub-*.msi
           generate_release_notes: true
