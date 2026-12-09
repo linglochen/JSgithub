@@ -4,7 +4,7 @@ use std::env;
 
 const APP_NAME: &str = "JSgithub";
 const APP_FILE: &str = "JSgithub.exe";
-const APP_VERSION: &str = "1.4.0.0";
+const APP_VERSION: &str = "1.5.0.0";
 const YEAR: u16 = 2026;
 
 fn main() {

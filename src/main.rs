@@ -87,7 +87,7 @@ fn format_four_ver(v: &str) -> String {
         [a, b] => format!("{a}.{b}.0.0"),
         [a, b, c] => format!("{a}.{b}.{c}.0"),
         [a, b, c, d, ..] => format!("{a}.{b}.{c}.{d}"),
-        _ => "1.3.0.0".to_string(),
+        _ => config::APP_VERSION.to_string(),
     }
 }
 
@@ -647,12 +647,19 @@ fn spawn_auto_probe(
     // 自动任务使用独立一轮取消令牌，避免上一次手动取消残留导致刚启动就中止。
     cancel.store(false, Ordering::Release);
     ui.set_status_is_error(false);
-    ui.set_status_bar_text(SharedString::from("正在自动更新节点列表并实测链路…"));
+    ui.set_status_bar_text(SharedString::from("正在实测五条链路并刷新 IP 列表…"));
     let tx = tx.clone();
     let cancel = cancel.clone();
     let state = state.clone();
     std::thread::spawn(move || {
-        // 1) 多源更新候选列表（失败时继续使用本地缓存）。
+        // 1) 先跑五条核心链路，概览页优先出现实时结果。
+        service::run_connectivity(&tx, &cfg);
+        if cancel.load(Ordering::Acquire) {
+            state.lock().unwrap().auto_probe_running = false;
+            return;
+        }
+
+        // 2) 多源更新候选列表（失败时继续使用本地缓存）。
         if let Err(e) = service::run_update_online(&tx, &cfg, true) {
             logger::warn(format!("启动自动更新节点列表失败，使用本地缓存：{e}"));
         }
@@ -661,18 +668,11 @@ fn spawn_auto_probe(
             return;
         }
 
-        // 2) 对候选做延迟 + 真实下载测速，填充概览与节点表的实时数据。
+        // 3) 对候选做延迟 + 真实下载测速，填充节点表与概览的实时数据。
         let targets = hosts::load_candidate_pairs().unwrap_or_default();
         if !targets.is_empty() && !state.lock().unwrap().op_running {
             service::run_test_all_parallel(&tx, targets, cfg.test_timeout_secs, &cancel);
         }
-        if cancel.load(Ordering::Acquire) {
-            state.lock().unwrap().auto_probe_running = false;
-            return;
-        }
-
-        // 3) 五条核心链路的实时连通与网速测试。
-        service::run_connectivity(&tx, &cfg);
         state.lock().unwrap().auto_probe_running = false;
     });
 }

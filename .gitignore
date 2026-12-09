@@ -1,5 +1,6 @@
 /target/
 /.tools/
+/交付/
 /*.exe
 /app.log
 /app.log.*

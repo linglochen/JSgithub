@@ -610,7 +610,7 @@ export component MainWindow inherits Window {
 
     // --- 窗口与导航状态 ---
     in property <string> win-title: "JSgithub · GitHub 加速器";
-    in property <string> app-version: "1.4.0.0";
+    in property <string> app-version: "1.5.0.0";
     in property <string> theme-label: "主题: 自动";
     in property <int> theme-mode: 0; // 0=自动 1=浅色 2=深色
     in property <bool> is-admin: false;
@@ -2354,10 +2354,15 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px; alignment: center;
                     Text { text: "项目地址"; font-size: 12.5px; font-weight: 600; color: Theme.dim; }
-                    Text {
-                        text: root.project-url;
-                        font-size: 12.5px;
-                        color: Theme.accent;
+                    Rectangle {
+                        width: link-text.preferred-width;
+                        height: link-text.preferred-height;
+                        background: transparent;
+                        link-text := Text {
+                            text: root.project-url;
+                            font-size: 12.5px;
+                            color: Theme.accent;
+                        }
                         TouchArea {
                             width: 100%; height: 100%;
                             mouse-cursor: MouseCursor.pointer;
@@ -2367,11 +2372,11 @@ export component MainWindow inherits Window {
                 }
                 HRule {}
                 Rectangle { vertical-stretch: 1; }
+                Text { text: "Copyright © 2026 岚乔. All rights reserved."; font-size: 10.5px; color: Theme.dim; horizontal-alignment: center; }
                 HorizontalLayout {
                     alignment: center;
                     LqButton { text: "确定"; primary: true; min-w: 88px; btn-height: 30px; clicked => { root.about-visible = false; } }
                 }
-                Text { text: "Copyright © 2026 岚乔. All rights reserved."; font-size: 10.5px; color: Theme.dim; horizontal-alignment: center; }
             }
         }
     }
