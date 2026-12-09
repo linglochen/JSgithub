@@ -4,11 +4,14 @@
 //! 连通性报告与终态结果，严格做到不阻塞 UI 线程、不持锁重入、失败 100% 零残留。
 
 use crate::core::network::{ConnectivityReport, ProbeResult, SpeedResult};
-use crate::core::{config, download, fileio, git_accel, hosts, logger, network, proxy, update};
+use crate::core::{
+    config, download, fileio, git_accel, hosts, local_proxy, logger, network, proxy, update,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::thread;
 
 #[derive(Clone, Debug)]
 pub enum ServiceEvent {
@@ -69,6 +72,8 @@ pub enum ServiceEvent {
         latency_ms: Option<u32>,
         reason: Option<String>,
     },
+    /// 本地 GitHub 加速代理的连接日志（应用名/URL/延迟/网速/结果/详情）
+    ProxyLog(local_proxy::ProxyLogEntry),
 }
 
 fn send_progress(tx: &Sender<ServiceEvent>, text: impl Into<String>, done: usize, total: usize) {
@@ -526,7 +531,7 @@ pub fn run_disable_or_restore(tx: &Sender<ServiceEvent>, cfg: &config::AppConfig
     let mut notes: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
-    send_progress(tx, "正在还原原始 hosts 并刷新 DNS…", 0, 4);
+    send_progress(tx, "正在还原原始 hosts 并刷新 DNS…", 0, 5);
     let (cleaned, _) = hosts::cleanup_all_stale_temps();
     match hosts::restore_from_backup() {
         Ok(msg) => notes.push(msg),
@@ -536,7 +541,7 @@ pub fn run_disable_or_restore(tx: &Sender<ServiceEvent>, cfg: &config::AppConfig
         }
     }
 
-    send_progress(tx, "正在还原 Git 镜像配置…", 1, 4);
+    send_progress(tx, "正在还原 Git 镜像配置…", 1, 5);
     if git_accel::find_git().is_some() {
         match git_accel::disable(cfg) {
             Ok(msg) => notes.push(msg),
@@ -544,7 +549,7 @@ pub fn run_disable_or_restore(tx: &Sender<ServiceEvent>, cfg: &config::AppConfig
         }
     }
 
-    send_progress(tx, "正在还原 Git 代理配置…", 2, 4);
+    send_progress(tx, "正在还原 Git 代理配置…", 2, 5);
     if proxy::git_proxy_is_enabled() {
         match proxy::toggle_git_proxy() {
             Ok((_, msg)) => notes.push(msg),
@@ -552,7 +557,17 @@ pub fn run_disable_or_restore(tx: &Sender<ServiceEvent>, cfg: &config::AppConfig
         }
     }
 
-    send_progress(tx, "正在还原 Git 传输调优…", 3, 4);
+    send_progress(tx, "正在还原系统代理与 PAC…", 3, 5);
+    if local_proxy::stop_global() {
+        notes.push("已停止 GitHub 加速代理".to_string());
+    }
+    if let Err(e) = crate::core::wininet::restore() {
+        failed.push(format!("系统代理/PAC：{e}"));
+    } else {
+        notes.push("系统代理/PAC 已还原".to_string());
+    }
+
+    send_progress(tx, "正在还原 Git 传输调优…", 4, 5);
     if git_accel::git_tuning_is_enabled() {
         match git_accel::toggle_git_tuning() {
             Ok((_, msg)) => notes.push(msg),
@@ -568,7 +583,7 @@ pub fn run_disable_or_restore(tx: &Sender<ServiceEvent>, cfg: &config::AppConfig
             msg.push_str(&format!("（同时清理了 {cleaned} 个残留临时文件）"));
         }
         if !notes.is_empty() {
-            msg.push_str("：");
+            msg.push('：');
             msg.push_str(&notes.join("；"));
         }
         logger::info(&msg);
@@ -637,6 +652,111 @@ pub fn run_test_ips(
             toast: false,
         });
     }
+}
+
+/// 延迟测速 + 真实下载测速同步进行：
+/// 两个并发池同时启动，先到的延迟结果立即刷新节点表，下载完成后同一行再补上网速与实测延迟。
+pub fn run_test_all_parallel(
+    tx: &Sender<ServiceEvent>,
+    targets: Vec<(String, String)>,
+    timeout_secs: f64,
+    cancel: &Arc<AtomicBool>,
+) {
+    let mut ips: Vec<String> = targets.iter().map(|(ip, _)| ip.clone()).collect();
+    ips.sort();
+    ips.dedup();
+    let total = ips.len() + targets.len();
+    if total == 0 {
+        return;
+    }
+    send_progress(
+        tx,
+        format!(
+            "同步测速：{} 个延迟 + {} 个真实下载…",
+            ips.len(),
+            targets.len()
+        ),
+        0,
+        total,
+    );
+
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let speed_ok = std::sync::atomic::AtomicUsize::new(0);
+    let done_ref = &done;
+    let speed_ok_ref = &speed_ok;
+    let progress = |label: &str, finished: usize| {
+        send_progress(
+            tx,
+            format!("{label} · {finished}/{total} 完成"),
+            finished,
+            total,
+        );
+    };
+    let progress_ref = &progress;
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let res = network::test_ips_concurrent(&ips, timeout_secs, cancel, move |_, _| {
+                let finished = done_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                progress_ref("同步测速（延迟）", finished);
+            });
+            let _ = tx.send(ServiceEvent::ProbeBatch(res));
+        });
+
+        scope.spawn(|| {
+            let tx_cb = tx.clone();
+            let results = network::test_real_speeds_concurrent(
+                &targets,
+                timeout_secs.max(3.5),
+                cancel,
+                move |_, _, pair, res| {
+                    if res.speed_kbps.is_some() {
+                        speed_ok_ref.fetch_add(1, Ordering::AcqRel);
+                    }
+                    let mut sp = HashMap::with_capacity(1);
+                    sp.insert(pair.clone(), res.clone());
+                    let _ = tx_cb.send(ServiceEvent::SpeedBatch(sp));
+                    if let Some(ms) = res.latency_ms {
+                        let mut pr = HashMap::with_capacity(1);
+                        pr.insert(
+                            pair.0.clone(),
+                            ProbeResult {
+                                latency_ms: Some(ms),
+                                reason: None,
+                            },
+                        );
+                        let _ = tx_cb.send(ServiceEvent::ProbeBatch(pr));
+                    }
+                    let finished = done_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                    progress_ref("同步测速（真实下载）", finished);
+                },
+            );
+            let mut batch = HashMap::new();
+            batch.extend(results);
+            let _ = tx.send(ServiceEvent::SpeedBatch(batch));
+        });
+    });
+
+    if cancel.load(Ordering::Acquire) {
+        finish_cancelled(tx);
+        return;
+    }
+    let ok = speed_ok.load(Ordering::Acquire);
+    let msg = if ok > 0 {
+        format!(
+            "同步测速完成：{} 个节点测得上行/下行真实速度（延迟与下载结果已合并展示）",
+            ok
+        )
+    } else {
+        "同步测速完成：未测得有效下载速度，请查看节点状态".to_string()
+    };
+    logger::info(&msg);
+    let _ = tx.send(ServiceEvent::OpFinished {
+        ok: ok > 0,
+        degraded: false,
+        message: msg,
+        toast: false,
+    });
 }
 
 /// 真实下载带宽测速（边测边回传，界面实时刷新每个节点的 MB/s 或 KB/s）

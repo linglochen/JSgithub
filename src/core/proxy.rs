@@ -2,7 +2,6 @@
 
 use crate::core::{config, fileio, git_accel, logger};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -52,7 +51,7 @@ struct GitProxyBackup {
 }
 
 fn backup_path() -> PathBuf {
-    config::data_dir().join(BACKUP_FILE)
+    config::config_dir().join(BACKUP_FILE)
 }
 
 fn detect_raw_proxy() -> Option<(String, String)> {
@@ -97,6 +96,55 @@ fn detect_raw_proxy() -> Option<(String, String)> {
         }
     }
     None
+}
+
+/// 只返回可直接转发的 HTTP/SOCKS 上游代理，不把 PAC 脚本当成上游。
+/// 供 v1.3 本地加速代理“复用系统代理”模式使用。
+pub fn detect_upstream_proxy() -> Option<(String, String)> {
+    // 1. Windows WinINET 静态代理（ProxyServer），PAC 由本程序自己接管
+    #[cfg(windows)]
+    {
+        use winreg::enums::*;
+        use winreg::RegKey;
+        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        {
+            let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+            if enabled != 0 {
+                if let Ok(server) = key.get_value::<String, _>("ProxyServer") {
+                    let s = parse_wininet_server(&server);
+                    if !s.is_empty() {
+                        return Some((normalize_proxy_url(&s), "系统代理".to_string()));
+                    }
+                }
+            }
+        }
+    }
+    // 2. 环境变量（仅在系统未启用静态代理时兜底）
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let v = val.trim();
+            if !v.is_empty() && !v.to_ascii_lowercase().starts_with("pac") {
+                return Some((normalize_proxy_url(v), format!("环境变量 {key}")));
+            }
+        }
+    }
+    None
+}
+
+fn normalize_proxy_url(server: &str) -> String {
+    let s = server.trim();
+    if s.contains("://") {
+        s.to_string()
+    } else {
+        format!("http://{s}")
+    }
 }
 
 fn parse_wininet_server(raw: &str) -> String {
@@ -207,9 +255,7 @@ fn set_git_proxy(proxy_url: &str) -> Result<(), String> {
             http_proxy: old_http,
             https_proxy: old_https,
         };
-        if let Ok(json) = serde_json::to_string_pretty(&bak) {
-            let _ = fileio::safe_write_bytes(&bp, json.as_bytes(), true);
-        }
+        let _ = crate::core::secure_store::write_json(&bp, &bak);
     }
     for key in ["http.proxy", "https.proxy"] {
         let (ok, _, err) = git_accel::run_git(&["config", "--global", key, proxy_url], 8)?;
@@ -227,14 +273,12 @@ fn clear_git_proxy() -> Result<(), String> {
 
     let bp = backup_path();
     if bp.exists() {
-        if let Ok(txt) = fs::read_to_string(&bp) {
-            if let Ok(bak) = serde_json::from_str::<GitProxyBackup>(&txt) {
-                if let Some(h) = bak.http_proxy {
-                    let _ = git_accel::run_git(&["config", "--global", "http.proxy", &h], 8);
-                }
-                if let Some(s) = bak.https_proxy {
-                    let _ = git_accel::run_git(&["config", "--global", "https.proxy", &s], 8);
-                }
+        if let Ok(bak) = crate::core::secure_store::read_json::<GitProxyBackup>(&bp) {
+            if let Some(h) = bak.http_proxy {
+                let _ = git_accel::run_git(&["config", "--global", "http.proxy", &h], 8);
+            }
+            if let Some(s) = bak.https_proxy {
+                let _ = git_accel::run_git(&["config", "--global", "https.proxy", &s], 8);
             }
         }
         let _ = fileio::force_remove_file(&bp);

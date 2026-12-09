@@ -436,8 +436,8 @@ mod tests {
     #[test]
     fn binary_path_contains_service_args() {
         let path = service_binary_path(
-            Path::new(r"C:\ProgramData\LanQiao\JSgithub\config.json"),
-            Path::new(r"C:\ProgramData\LanQiao\JSgithub\github_hosts.txt"),
+            Path::new(r"C:\Users\fan15\AppData\Local\JSgithub\config\config.json"),
+            Path::new(r"C:\Users\fan15\AppData\Local\JSgithub\config\github_hosts.txt"),
         )
         .expect("path");
         assert!(path.contains("--service"));

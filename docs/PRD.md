@@ -8,6 +8,7 @@
 
 | 版本号 | 日期 | 作者 |
 |--------|------|------|
+| V 1.3.0.0 | 2026-12-09 | 岚乔 / 用户 |
 | V 1.2.0.0 | 2026-12-06 | 岚乔 / 用户 |
 | V 1.1.0.1 | 2026-12-06 | 岚乔 / 用户 |
 
@@ -123,7 +124,8 @@
 | 桌面规范 | 岚乔 UI 规范、三态主题与系统托盘 | Auto/Light/Dark 主题循环（监听系统注册表）、run() 前中心上移 4% 启动定位、全尺寸 Win32 图标、单实例互斥、托盘常驻、统一居中关于页 | P0 |
 | 权限与系统集成 | 管理员状态按钮 | 左侧栏常驻：非管理员红色闪动「以管理员方式运行」，点击 UAC 重启；管理员绿色「当前管理员模式」 | P0 |
 | 权限与系统集成 | GithubJS 守护服务与开机启动 | 服务以 LocalSystem 后台守护 hosts；设置可开关；开机启动写 HKCU Run 绝对路径；关闭后删除服务项与启动项，无残留 | P0 |
-| 安装与卸载 | MSI / setup.exe / 便携三形态 | Release 同时提供便携 exe、MSI、setup.exe；安装版数据落 ProgramData；卸载停服务、删启动项、还原 hosts/Git 配置并清理数据目录 | P0 |
+| 安装与卸载 | MSI / setup.exe / 便携三形态 | Release 同时提供便携 exe、MSI、setup.exe；运行数据统一落用户 AppData 的 `%LOCALAPPDATA%\JSgithub` 并加密保存；卸载停服务、删启动项、完整还原 hosts/Git/系统代理/PAC 并跨用户清理数据目录 | P0 |
+| 网络加速 | GitHub 专属代理与 PAC 分流 | 本地 HTTP CONNECT 代理只处理 GitHub 域名；分流 PAC 只把 GitHub 指向本地代理，其他流量按用户原设置直连或走原代理；支持内置优选 IP、系统代理复用与自定义 HTTP/SOCKS5 上游 | P0 |
 | 还原与测速 | 停用全量还原与切换测速 | 停用加速时还原 hosts + Git 镜像 + Git 代理 + Git 调优；自动/手动切换链路后对新链路做真实 HTTPS 下载测速并展示；主站/api/raw/codeload/assets 五条链路并发实测 | P0 |
 | 诊断与配置 | GitHub 访问记录 | 自动识别本机所有主流浏览器（Chromium + Firefox 内核），仅筛选可加速的 GitHub 域名；记录访问时间、浏览器、标题、链接与次数，本机保存、可清空、可点击重新打开 | P1 |
 
@@ -645,7 +647,7 @@
 
 **功能描述**
 
-新增 Windows 服务 `GithubJS`，以 `LocalSystem` 账户运行同一 `JSgithub.exe` 的无界面服务模式（`--service`）。服务复用实时链路守护引擎，在用户未打开主界面时持续探测 hosts、自动切换可用 IP、刷新 DNS。主界面仍以当前登录用户运行，通过 `C:\ProgramData\LanQiao\JSgithub\config.json` 与服务共享配置，通过 SCM 查询服务状态。
+新增 Windows 服务 `GithubJS`，以 `LocalSystem` 账户运行同一 `JSgithub.exe` 的无界面服务模式（`--service`）。服务复用实时链路守护引擎，在用户未打开主界面时持续探测 hosts、自动切换可用 IP、刷新 DNS。主界面仍以当前登录用户运行，通过 `%LOCALAPPDATA%\JSgithub\config\config.json` 与服务共享配置，通过 SCM 查询服务状态。
 
 设置页新增「系统集成」卡片：
 
@@ -695,10 +697,10 @@ Service   = GithubJS
 
 在保留便携单文件 `JSgithub.exe` 的基础上，Release 增加：
 
-- `JSgithub-1.2.0.0.msi`：WiX per-machine MSI，安装到 `C:\Program Files\JSgithub`，写入 `HKLM\SOFTWARE\LanQiao\JSgithub` 安装标记与 ProgramData 数据目录 ACL。
-- `JSgithub-1.2.0.0-setup.exe`：WiX Burn 引导程序，内嵌 MSI，提供双击安装/卸载入口。
+- `JSgithub-1.3.0.0.msi`：WiX per-machine MSI，安装到 `C:\Program Files\JSgithub`，写入 `HKLM\SOFTWARE\LanQiao\JSgithub` 安装标记。
+- `JSgithub-1.3.0.0-setup.exe`：WiX Burn 引导程序，内嵌 MSI，提供双击安装/卸载入口。
 
-安装版启动时通过 `HKLM\SOFTWARE\LanQiao\JSgithub\Mode=installed` 识别，数据目录改为 `C:\ProgramData\LanQiao\JSgithub`。便携版仍使用 exe 同目录配置。
+安装版与便携版统一使用用户数据目录 `%LOCALAPPDATA%\JSgithub`：配置与备份在 `config\`，日志在 `log\`，访问记录与服务状态在 `data\`，PAC 等运行时文件在 `runtime\`。配置文件使用 AES-256-CBC 加密，并携带 SHA1 + MD5 双摘要校验；首次运行自动迁移 v1.2 的 ProgramData / exe 同目录明文数据。
 
 **卸载流程**
 
@@ -706,14 +708,16 @@ Service   = GithubJS
 [MSI 卸载 / setup.exe 卸载]
   → CloseApplication 关闭运行中的 JSgithub
   → ServiceControl 停止并删除 GithubJS 服务
-  → 自定义动作 JSgithub.exe --elevated --no-gui --action uninstall-cleanup
+  → 自定义动作（当前用户，模拟用户令牌）JSgithub.exe --no-gui --action uninstall-cleanup
        ├─ 删除 HKCU Run 启动项
+       ├─ 停止本地加速代理与实时链路守护
        ├─ 还原 hosts：优先用原始备份，缺失则按标记段剔除；保留用户非加速条目
        ├─ 还原 Git 镜像 insteadOf / pushInsteadOf、Git 代理、Git 传输调优
+       ├─ 还原系统代理/PAC（按首次应用前的备份精确写回）
        ├─ 删除 hosts.github_backup
-       ├─ 删除 C:\ProgramData\LanQiao\JSgithub
-       ├─ 删除 %LOCALAPPDATA%\LanQiao\JSgithub
-       └─ 删除服务日志/状态文件
+       └─ 删除当前用户 %LOCALAPPDATA%\JSgithub 数据目录
+  → 自定义动作（SYSTEM）JSgithub.exe --no-gui --action uninstall-sweep
+       └─ 跨用户清理 ProgramData\LanQiao\JSgithub、AppData\Local\JSgithub、AppData\Roaming\JSgithub 旧数据
   → MSI 删除 Program Files 文件、开始菜单/桌面快捷方式、HKLM 安装标记
   → 结束，无服务项、无启动项、无数据目录残留
 ```
@@ -918,6 +922,10 @@ D:\zcod\GIThubjiasu\
 │   │   ├── git_accel.rs           # Git 镜像加速（insteadOf + pushInsteadOf + 备份还原）
 │   │   ├── download.rs            # 下载加速链接识别、转换与镜像并发测速
 │   │   ├── proxy.rs               # 环境变量 + WinINET 代理探测、连通验证、Git 代理开关
+│   │   ├── wininet.rs             # 系统代理快照/备份/GitHub-only PAC 应用与精确还原
+│   │   ├── gh_domains.rs          # GitHub 域名判定、authority 解析与 PAC 生成
+│   │   ├── local_proxy.rs         # GitHub-only CONNECT/HTTP 本地加速代理、上游复用与连接日志
+│   │   ├── secure_store.rs        # AES-256-CBC + SHA1 + MD5 配置加密与完整性校验
 │   │   ├── logger.rs              # 文件轮转日志 + 内存环形缓冲（供右侧日志面板实时预览）
 │   │   └── service.rs             # 四级自适应一键加速编排、取消令牌、定时刷新调度
 │   └── win32/                     # Windows 原生集成
@@ -929,3 +937,75 @@ D:\zcod\GIThubjiasu\
 ├── Cargo.toml                     # 依赖清单（锁定 Slint 1.19 git master + renderer-software + release 优化）
 └── Cargo.lock                     # 依赖锁定文件
 ```
+
+---
+
+## 八、v1.3 增量需求冻结
+
+### 功能 11：GitHub 专属加速代理与系统分流
+
+**功能描述**
+
+在 hosts 加速之外新增不依赖系统全局代理的 GitHub 专属通道：
+
+- 本地启动 `127.0.0.1:<port>` HTTP CONNECT / HTTP 正向代理，仅接受 GitHub 域名；非 GitHub 请求返回 403，避免被其他应用误用。
+- 代理按优选 IP 直连；上游可选「内置优选 IP」「复用系统 HTTP/SOCKS 代理」「自定义 HTTP/SOCKS5」。
+- 启用「自动应用 PAC」时，将 GitHub-only PAC 写入 `HKCU\...\Internet Settings\AutoConfigURL`；PAC 只把 GitHub 域名指向本地代理，其余流量按用户原静态代理或 DIRECT 处理。
+- 应用 PAC 前完整备份 `ProxyEnable` / `ProxyServer` / `AutoConfigURL`；停用、退出、卸载时按备份精确写回。
+
+**交互与状态**
+
+| 场景 | 行为 |
+|------|------|
+| 启用代理 | 启动本地代理 → 应用 PAC → 设置页显示监听端口、上游模式与 PAC 状态 |
+| 停用代理 | 停止本地代理 → 还原 PAC/系统代理 → 状态回到「未启用（系统代理：…）」 |
+| 关闭自动 PAC | 立即还原之前写入的系统代理设置，避免悬挂 PAC |
+| 上游失败 | 自动切换到下一个优选 IP；记录连接日志并更新链路状态 |
+| 浏览器访问非 GitHub | PAC 返回原代理或 DIRECT，请求不经过本程序 |
+
+### 功能 12：连接日志与并行测速
+
+- 本地代理记录每次连接的应用名（PID + 进程路径）、方法、主机、URL、路由、状态、延迟、耗时、上下行字节、均速、结果与请求详情。
+- 诊断日志页新增「连接日志」列表：支持一键到底、自动滚动、原生可拖拽滚动条、右键查看请求详情。
+- HTTPS 隧道只能看到 CONNECT 结果与字节/延迟；明文 HTTP 才能记录真实 HTTP 状态码。
+- 延迟测试与真实下载测速并行执行，结果同时写入候选表与概览状态。
+- GitHub API 超时 / 403 / 429 在连接日志中分类标记；API 超时与重试次数可在偏好设置调整。
+
+### 功能 13：用户数据目录与配置加密
+
+**目录结构**
+
+```text
+%LOCALAPPDATA%\JSgithub\
+├── config\     config.json、候选清单、Git/WinINET 备份（加密）
+├── log\        app.log、service.log（纯文本，便于排障）
+├── data\       visit_history.json、service_status.json（加密）
+└── runtime\    jsgithub_proxy.pac（系统读取，必须明文）
+```
+
+- 便携版与安装版统一使用该目录，不再写入 `ProgramData` 或 exe 同目录。
+- 首次运行自动迁移 v1.2 的 `C:\ProgramData\LanQiao\JSgithub`、`%LOCALAPPDATA%\LanQiao\JSgithub` 与 exe 同目录数据；明文配置迁移时自动转为密文并删除旧明文。
+- 配置/备份/访问记录/服务状态统一使用 `secure_store`：文件头 `JSG1` + 格式版本 + AES-256-CBC 随机 IV + SHA1(明文) + MD5(明文) + PKCS#7 密文；读取时双摘要校验，损坏或篡改明确报错并回退默认配置。
+- 旧明文文件可被兼容读取，首次保存自动升级为密文。
+
+### 功能 14：停用/卸载全量还原
+
+**停用加速还原顺序**
+
+```text
+停止实时链路守护
+→ 还原 hosts（原始备份优先，缺失按标记段剔除）
+→ 还原 Git 镜像 insteadOf / pushInsteadOf
+→ 还原 Git 代理
+→ 停止本地加速代理
+→ 按备份还原系统代理与 AutoConfigURL，删除 PAC 文件
+→ 还原 Git 传输调优
+→ 刷新 DNS 与 WinINET，更新界面状态
+```
+
+**卸载还原**
+
+- 当前用户动作以用户令牌执行（MSI deferred impersonated），确保 HKCU 系统代理、启动项、Git 全局配置与 hosts 还原到正确用户。
+- SYSTEM 动作跨用户清理 `ProgramData\LanQiao\JSgithub`、`%LOCALAPPDATA%\JSgithub`、`%APPDATA%\JSgithub` 与旧 `LanQiao` 目录。
+- 卸载前停止本地代理、链路守护与 `GithubJS` 服务；删除 PAC、备份、日志、访问记录与配置文件。
+- 不删除用户自己的 hosts 条目、Git 配置、代理软件设置或其他文件。

@@ -6,7 +6,6 @@
 
 use crate::core::{config, download, fileio, logger};
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -44,7 +43,7 @@ struct GitMirrorBackup {
 }
 
 fn backup_path() -> PathBuf {
-    config::data_dir().join(BACKUP_FILE)
+    config::config_dir().join(BACKUP_FILE)
 }
 
 pub fn find_git() -> Option<PathBuf> {
@@ -261,9 +260,7 @@ pub fn enable(cfg: &config::AppConfig) -> Result<String, String> {
         let bak = GitMirrorBackup {
             rules: read_url_rules(),
         };
-        if let Ok(json) = serde_json::to_string_pretty(&bak) {
-            let _ = fileio::safe_write_bytes(&bp, json.as_bytes(), true);
-        }
+        let _ = crate::core::secure_store::write_json(&bp, &bak);
     }
 
     // 清理旧的本程序规则，再写入最优镜像 + pushInsteadOf 安全保护
@@ -317,12 +314,10 @@ pub fn disable(cfg: &config::AppConfig) -> Result<String, String> {
 
     let bp = backup_path();
     if bp.exists() {
-        if let Ok(txt) = fs::read_to_string(&bp) {
-            if let Ok(bak) = serde_json::from_str::<GitMirrorBackup>(&txt) {
-                for (k, v) in bak.rules {
-                    if is_our_rule(&k, &v, &mirrors).is_none() {
-                        let _ = run_git(&["config", "--global", &k, &v], 6);
-                    }
+        if let Ok(bak) = crate::core::secure_store::read_json::<GitMirrorBackup>(&bp) {
+            for (k, v) in bak.rules {
+                if is_our_rule(&k, &v, &mirrors).is_none() {
+                    let _ = run_git(&["config", "--global", &k, &v], 6);
                 }
             }
         }
@@ -342,7 +337,7 @@ struct GitTuningBackup {
 }
 
 fn tuning_backup_path() -> PathBuf {
-    config::data_dir().join(TUNING_BACKUP_FILE)
+    config::config_dir().join(TUNING_BACKUP_FILE)
 }
 
 pub fn git_tuning_is_enabled() -> bool {
@@ -367,16 +362,14 @@ pub fn toggle_git_tuning() -> Result<(bool, String), String> {
     if git_tuning_is_enabled() {
         let bp = tuning_backup_path();
         if bp.exists() {
-            if let Ok(txt) = fs::read_to_string(&bp) {
-                if let Ok(bak) = serde_json::from_str::<GitTuningBackup>(&txt) {
-                    for (k, old_v) in bak.entries {
-                        match old_v {
-                            Some(v) => {
-                                let _ = run_git(&["config", "--global", &k, &v], 6);
-                            }
-                            None => {
-                                let _ = run_git(&["config", "--global", "--unset-all", &k], 6);
-                            }
+            if let Ok(bak) = crate::core::secure_store::read_json::<GitTuningBackup>(&bp) {
+                for (k, old_v) in bak.entries {
+                    match old_v {
+                        Some(v) => {
+                            let _ = run_git(&["config", "--global", &k, &v], 6);
+                        }
+                        None => {
+                            let _ = run_git(&["config", "--global", "--unset-all", &k], 6);
                         }
                     }
                 }
@@ -401,9 +394,7 @@ pub fn toggle_git_tuning() -> Result<(bool, String), String> {
                     .filter(|s| !s.is_empty());
                 entries.push(((*k).to_string(), old));
             }
-            if let Ok(json) = serde_json::to_string_pretty(&GitTuningBackup { entries }) {
-                let _ = fileio::safe_write_bytes(&bp, json.as_bytes(), true);
-            }
+            let _ = crate::core::secure_store::write_json(&bp, &GitTuningBackup { entries });
         }
         for (k, v) in TUNING_KEYS {
             let (ok, _, err) = run_git(&["config", "--global", k, v], 6)?;

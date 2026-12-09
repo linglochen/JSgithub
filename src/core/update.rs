@@ -20,8 +20,6 @@ pub const REPO: &str = "JSgithub";
 /// 发布页（检查失败或没有 exe 资产时的兜底入口）
 pub const RELEASES_PAGE: &str = "https://github.com/linglochen/JSgithub/releases";
 
-const API_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
-const API_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -107,7 +105,7 @@ pub fn check_latest(cfg: &config::AppConfig) -> Result<Option<UpdateInfo>, Strin
 
     let mut last_err = String::new();
     for (url, is_direct) in endpoints {
-        match fetch_release(&url) {
+        match fetch_release(&url, cfg) {
             Ok(Some(info)) => {
                 if !is_direct {
                     logger::info("更新检查已自动切换 GitHub 加速链路");
@@ -140,32 +138,79 @@ pub fn check_latest(cfg: &config::AppConfig) -> Result<Option<UpdateInfo>, Strin
     })
 }
 
-fn fetch_release(url: &str) -> Result<Option<UpdateInfo>, String> {
+fn fetch_release(url: &str, cfg: &config::AppConfig) -> Result<Option<UpdateInfo>, String> {
+    let connect_timeout = Duration::from_secs(cfg.api_connect_timeout_secs.clamp(2, 30) as u64);
+    let read_timeout = Duration::from_secs(cfg.api_read_timeout_secs.clamp(3, 60) as u64);
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(API_CONNECT_TIMEOUT)
-        .timeout_read(API_READ_TIMEOUT)
+        .timeout_connect(connect_timeout)
+        .timeout_read(read_timeout)
         .user_agent(&format!("JSgithub/{}", config::APP_VERSION))
         .build();
 
-    let resp = match agent
-        .get(url)
-        .set("Accept", "application/vnd.github+json")
-        .set("X-GitHub-Api-Version", "2022-11-28")
-        .call()
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => return Ok(None),
-        Err(ureq::Error::Status(403, _)) => {
-            return Err("GitHub API 请求过于频繁（HTTP 403）".to_string())
+    let attempts = cfg.api_max_retries.min(3) + 1;
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        let resp = agent
+            .get(url)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .call();
+        match resp {
+            Ok(r) => {
+                let text = r.into_string().map_err(|e| format!("读取响应失败：{e}"))?;
+                return parse_release(&text);
+            }
+            Err(ureq::Error::Status(404, _)) => return Ok(None),
+            Err(ureq::Error::Status(403, _)) => {
+                last_err = "GitHub API 请求过于频繁（HTTP 403 限流）".to_string();
+                if attempt + 1 < attempts {
+                    logger::warn(format!(
+                        "GitHub API 403 限流，{}ms 后重试（{}/{}）",
+                        900,
+                        attempt + 1,
+                        attempts
+                    ));
+                    std::thread::sleep(Duration::from_millis(900));
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Err(ureq::Error::Status(429, _)) => {
+                last_err = "GitHub API 请求频率受限（HTTP 429）".to_string();
+                if attempt + 1 < attempts {
+                    std::thread::sleep(Duration::from_millis(1_200));
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("GitHub API 返回 HTTP {code}"));
+            }
+            Err(e) => {
+                let text = e.to_string();
+                last_err =
+                    if text.to_ascii_lowercase().contains("timed out") || text.contains("超时") {
+                        format!(
+                            "GitHub API 请求超时（连接 {}s / 读取 {}s）",
+                            cfg.api_connect_timeout_secs, cfg.api_read_timeout_secs
+                        )
+                    } else {
+                        format!("连接失败：{e}")
+                    };
+                if attempt + 1 < attempts {
+                    logger::warn(format!(
+                        "GitHub API 请求失败，准备重试（{}/{}）：{last_err}",
+                        attempt + 1,
+                        attempts
+                    ));
+                    std::thread::sleep(Duration::from_millis(700));
+                    continue;
+                }
+                return Err(last_err);
+            }
         }
-        Err(ureq::Error::Status(code, _)) => return Err(format!("GitHub API 返回 HTTP {code}")),
-        Err(e) => return Err(format!("连接失败：{e}")),
-    };
-
-    let text = resp
-        .into_string()
-        .map_err(|e| format!("读取响应失败：{e}"))?;
-    parse_release(&text)
+    }
+    Err(last_err)
 }
 
 fn parse_release(text: &str) -> Result<Option<UpdateInfo>, String> {

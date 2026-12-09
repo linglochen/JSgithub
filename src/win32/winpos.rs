@@ -123,7 +123,7 @@ pub fn apply_icon_from_exe_resource() -> bool {
         if inst == 0 {
             return false;
         }
-        let res_id = 1 as *const u16; // winresource 将 ICO 组写入资源 ID 1
+        let res_id = std::ptr::without_provenance::<u16>(1); // winresource 将 ICO 组写入资源 ID 1
         let big = LoadIconW(inst, res_id);
         let small = LoadIconW(inst, res_id);
         if big == 0 && small == 0 {

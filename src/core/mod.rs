@@ -1,13 +1,17 @@
 pub mod config;
 pub mod download;
 pub mod fileio;
+pub mod gh_domains;
 pub mod git_accel;
 pub mod hosts;
 pub mod link_watch;
+pub mod local_proxy;
 pub mod logger;
 pub mod network;
 pub mod proxy;
+pub mod secure_store;
 pub mod service;
 pub mod service_runtime;
 pub mod update;
 pub mod visit_history;
+pub mod wininet;

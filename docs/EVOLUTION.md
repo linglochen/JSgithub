@@ -129,6 +129,22 @@
 - **影响面**：左侧栏、设置页、诊断页/概览页实测卡片、新增访问记录页；SCM 服务与 HKCU 启动项；hosts/Git 全量还原；MSI/setup 打包；exe 与托盘图标。
 - **回归验证**：`cargo check` 0 错误；`cargo test` 21 项全部通过；`cargo build --release` 成功（本地 15,170,560 B；CI 发布版 15,181,312 B，SHA256 `647B6868542C31689155C3B5BADB5B0D77B209EFFB9D8C192F9D230EAB3F19F7`）；发布 MSI 7,106,560 B（SHA256 `C896CD1BC571B2CE5E06E753418733812738D2A482C4A4CD49F8D9C57B3F2167`）、setup 7,959,433 B（SHA256 `0F32E557D47A3DB57E54519CC2FC3C510E83FC590E1B32AA78914EF758EC11BF`），MSI 管理安装解包出的 exe 哈希与发布 exe 一致，文件/产品版本均为 `1.2.0.0`。UI 实拍确认：非管理员红色闪动「以管理员方式运行」、5 链路并发实测（github/api/raw/codeload/assets 均带测试时间与延迟/速度）、诊断页 5 链路与代理状态、访问记录页自动识别 5 个浏览器共 129 条记录。GitHub Actions `release` 运行 47735826802 成功并上传三类资产。受当前会话权限限制，绿色管理员状态、服务安装/删除、hosts 自动切换与 MSI 安装卸载需管理员环境实测。
 
+## [2026-12-09] 变更 12：GitHub 专属代理、实时连接日志、AppData 数据目录与 AES-256 配置加密
+- **变更类型**：新增功能 / 安全加固 / 架构迁移 / 还原修复
+- **触发原因**：用户要求 GitHub 访问走 hosts 或本地加速代理，代理绝不能影响系统其他流量；实测状态与节点列表实时更新；延迟与真实下载并行测速；连接日志展示应用名/URL/延迟/网速/结果并支持详情、自动滚动；API 超时与限流可观测可配置；运行数据统一放用户 AppData 的 `JSgithub`（配置 `config`、日志 `log`）；所有配置文件使用 AES256 + SHA1 + MD5；停用加速与卸载必须还原所有系统更改。
+- **改了什么**：
+  - 新增 `core/gh_domains.rs`：GitHub 域名判定、authority/URL 解析、GitHub-only PAC（非 GitHub 返回原静态代理或 DIRECT）。
+  - 新增 `core/local_proxy.rs`：`127.0.0.1` HTTP CONNECT/HTTP 本地代理，仅接受 GitHub 域名；上游支持内置优选 IP、系统 HTTP/SOCKS 代理与自定义 HTTP/SOCKS5；连接失败自动换 IP；记录应用名（`GetExtendedTcpTable` + `QueryFullProcessImageNameW`）、URL、延迟、字节、均速、结果与详情；`ProxyLog` 事件实时推送 UI。
+  - 新增 `core/wininet.rs`：应用 PAC 前备份 `ProxyEnable/ProxyServer/AutoConfigURL`，停用/退出/卸载精确还原；备份丢失且自身 PAC 生效时先清理再取快照，避免把自身 PAC 当原始配置。
+  - 新增 `core/secure_store.rs`：`JSG1` 文件头 + AES-256-CBC 随机 IV + SHA1/MD5 双摘要 + PKCS#7；配置、Git/WinINET 备份、候选清单、访问记录、服务状态统一加密；旧明文兼容读取并在首次保存时升级。
+  - 数据目录迁移：`config::data_dir()` 统一为 `%LOCALAPPDATA%\JSgithub`，分 `config/log/data/runtime` 四目录；首次运行从 ProgramData、旧 LanQiao 目录与 exe 同目录迁移并删除旧明文；PAC 放 `runtime` 供系统读取。
+  - 停用全量还原：`dispatch_disable_or_restore` 先停链路守护，再由 `service::run_disable_or_restore` 依次还原 hosts、Git 镜像、Git 代理、本地代理、系统代理/PAC、Git 传输调优；`EngineStatusRefresh` 同步把代理状态刷回「未启用」。
+  - 卸载：MSI 改为两条 deferred 自定义动作——用户令牌执行 `uninstall-cleanup`（还原 HKCU/Git/hosts 并删当前用户数据），SYSTEM 执行 `uninstall-sweep`（跨用户清理 ProgramData/AppData 旧目录）；`run_uninstall_cleanup` 增加 `local_proxy::stop_global()`，并清理新目录与旧便携目录。
+  - UI：诊断页新增连接日志 `ListView`、详情弹窗、一键到底/自动滚动/清空/复制；设置页新增代理卡片、上游模式、PAC 开关、API 超时与重试；延迟与真实下载并行测速按钮。
+  - 版本与发布：Cargo `1.3.0`，exe/界面 `1.3.0.0`；Release workflow 改为固定中文更新日志并上传 `JSgithub.exe`、`JSgithub-1.3.0.0.msi`、`JSgithub-1.3.0.0-setup.exe`。
+- **影响面**：系统代理/PAC、hosts、Git 全局配置、本地代理、诊断页/设置页、MSI 卸载流程、数据目录与所有配置读写路径。
+- **回归验证**：`cargo check` 0 错误；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo test` 37 项全部通过（新增加密回环、篡改拒绝、旧明文升级、PAC 分流、GitHub 域名判定、代理协议解析等）；`cargo fmt` 完成；`cargo build --release` 成功，exe 15,830,528 B、SHA256 `CC4836107BEE7A2BB574D0124CED85306CF801C4C260BA65915A79A08501E6BD`，本地 MSI 7,286,784 B、setup 8,140,567 B。首次启动实拍确认数据目录迁移到 `%LOCALAPPDATA%\JSgithub`，`config/config.json`、`github_hosts.txt`、`visit_history.json`、`service_status.json` 文件头均为 `JSG1`，旧 ProgramData / LanQiao 目录已清除。受当前会话非管理员限制，UAC、服务安装/删除、MSI 安装卸载、真实浏览器 PAC 分流与 SOCKS5 上游需管理员环境复测。
+
 ---
 
 ## 二、坑点档案

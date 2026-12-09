@@ -49,8 +49,34 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          name: JSgithub ${{ github.ref_name }}
+          body: |
+            ## JSgithub v1.3.0.0
+
+            ### 新增
+            - **GitHub 专属加速通道**：新增 GitHub-only 本地加速代理与 PAC 分流，只有 GitHub 域名走加速，其他网站保持原样。
+            - **双通道可选**：支持内置优选 IP、复用系统 HTTP/SOCKS 代理、自定义 HTTP/SOCKS5 上游。
+            - **实时链路监测**：链路超时立即切换节点，节点列表与实测状态实时刷新。
+            - **连接日志**：记录应用名、URL、延迟、网速、结果与请求详情；支持一键到底、自动滚动和拖拽滚动条。
+            - **并行测速**：延迟测试与真实下载测速同时进行、同时展示。
+            - **API 观测**：GitHub API 超时/限流（403/429）分类展示，超时与重试次数可在偏好设置调整。
+            - **全新数据目录**：运行数据统一存放 `%LOCALAPPDATA%\JSgithub`，配置在 `config`，日志在 `log`，并自动迁移 v1.2 旧数据。
+            - **配置加密**：配置文件采用 AES-256 + SHA1 + MD5 加密与完整性校验，旧明文配置首次保存自动升级。
+
+            ### 修复与优化
+            - 停用加速 / 退出 / 卸载时完整还原 hosts、Git 镜像、Git 代理、Git 传输调优、系统代理与 PAC，不影响系统原有网络设置。
+            - 卸载时跨用户清理 `ProgramData`、`AppData\Local`、`AppData\Roaming` 旧数据，并删除残留服务与启动项。
+            - 修复关闭“自动应用 PAC”后旧 PAC 未还原的问题；修复备份丢失时误把自身 PAC 当作原始设置备份的问题。
+            - 设置页自适应窗口宽度，代理卡片与控件不再溢出。
+
+            ### 安装包
+            - `JSgithub.exe`：单文件便携版，下载即用。
+            - `JSgithub-1.3.0.0.msi`：MSI 安装包，写入系统 hosts/服务需要管理员权限。
+            - `JSgithub-1.3.0.0-setup.exe`：引导安装程序，自动安装 MSI。
+
+            请优先使用 setup.exe 或 MSI 安装；升级前建议退出旧版本，安装程序会自动关闭正在运行的 JSgithub。
           files: |
             target/release/JSgithub.exe
             target/wix/JSgithub-*-setup.exe
             target/wix/JSgithub-*.msi
-          generate_release_notes: true
+          generate_release_notes: false

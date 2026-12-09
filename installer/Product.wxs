@@ -24,22 +24,9 @@
 
     <StandardDirectory Id="DesktopFolder" />
 
-    <StandardDirectory Id="CommonAppDataFolder">
-      <Directory Id="DATADIR" Name="LanQiao">
-        <Directory Id="COMPANYDATADIR" Name="JSgithub">
-          <Component Id="DataDirComponent" Guid="51A4A119-718E-47E0-ACB4-4568B19C10C9">
-            <CreateFolder>
-              <util:PermissionEx User="Users" GenericAll="yes" />
-            </CreateFolder>
-          </Component>
-        </Directory>
-      </Directory>
-    </StandardDirectory>
-
     <Feature Id="Main" Title="JSgithub" Level="1">
       <ComponentGroupRef Id="AppFiles" />
       <ComponentGroupRef Id="InstallState" />
-      <ComponentRef Id="DataDirComponent" />
     </Feature>
 
     <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
@@ -67,7 +54,6 @@
       <Component Id="InstallMarker" Guid="F3D76BC7-4F4D-44B8-8002-76897660BE89">
         <RegistryKey Root="HKLM" Key="SOFTWARE\LanQiao\JSgithub">
           <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
-          <RegistryValue Name="DataDir" Type="string" Value="[COMPANYDATADIR]" />
           <RegistryValue Name="Mode" Type="string" Value="installed" />
           <RegistryValue Name="Version" Type="string" Value="$(var.ProductVersion)" KeyPath="yes" />
         </RegistryKey>
@@ -86,15 +72,23 @@
                            RebootPrompt="no"
                            PromptToContinue="no" />
 
-    <CustomAction Id="UninstallCleanup"
+    <CustomAction Id="UninstallCleanupUser"
                   FileRef="JSgithubExe"
-                  ExeCommand="--elevated --no-gui --action uninstall-cleanup"
+                  ExeCommand="--no-gui --action uninstall-cleanup"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <CustomAction Id="UninstallSweepMachine"
+                  FileRef="JSgithubExe"
+                  ExeCommand="--no-gui --action uninstall-sweep"
                   Execute="deferred"
                   Impersonate="no"
                   Return="ignore" />
 
     <InstallExecuteSequence>
-      <Custom Action="UninstallCleanup" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="UninstallCleanupUser" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="UninstallSweepMachine" After="UninstallCleanupUser" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
   </Package>
 </Wix>

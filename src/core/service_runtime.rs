@@ -1,7 +1,7 @@
 //! GithubJS 守护服务运行时（Session 0，LocalSystem，无界面）
 //!
 //! 复用 `link_watch` 引擎：从显式配置/候选路径读取快照，持续探测并自动切换。
-//! GUI 通过 SCM 查询状态、通过 ProgramData 下的 config.json 共享设置。
+//! GUI 通过 SCM 查询状态、通过用户数据目录下的 config.json 共享设置。
 
 use crate::core::service::ServiceEvent;
 use crate::core::{config, hosts, link_watch, logger, network};
@@ -83,20 +83,35 @@ struct StatusFile {
     version: String,
 }
 
-/// 服务入口：由 main() 在检测到 `--service` 时调用。
-pub fn run(config_path: PathBuf, candidates_path: PathBuf) -> Result<(), String> {
-    let _ = PATHS.set((config_path.clone(), candidates_path));
-    let data_dir = config_path
+/// 数据根目录：config 路径为 `<root>\\config\\config.json` 时取 `<root>`。
+fn data_root(config_path: &Path) -> PathBuf {
+    let dir = config_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    if dir.file_name().and_then(|s| s.to_str()) == Some("config") {
+        dir.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        dir
+    }
+}
+
+/// 服务入口：由 main() 在检测到 `--service` 时调用。
+pub fn run(config_path: PathBuf, candidates_path: PathBuf) -> Result<(), String> {
+    let _ = PATHS.set((config_path.clone(), candidates_path));
+    let root = data_root(&config_path);
+    let log_dir = root.join("log");
+    let data_dir = root.join("data");
+    let _ = std::fs::create_dir_all(&log_dir);
     let _ = std::fs::create_dir_all(&data_dir);
     let cfg = if config_path.exists() {
         config::load_config_at(&config_path)
     } else {
         config::AppConfig::default()
     };
-    logger::init(data_dir.join("service.log"), cfg.debug_logging);
+    logger::init(log_dir.join("service.log"), cfg.debug_logging);
     logger::info(format!(
         "GithubJS 服务启动：config={} candidates={}",
         config_path.display(),
@@ -277,10 +292,8 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 fn worker(config_path: PathBuf, candidates_path: PathBuf) {
-    let data_dir = config_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let data_dir = data_root(&config_path).join("data");
+    let _ = std::fs::create_dir_all(&data_dir);
     let mut watch = ServiceWatch::new(config_path, candidates_path);
     let (tx, rx) = mpsc::channel::<ServiceEvent>();
     let handle = link_watch::spawn(tx, move || watch.input());
@@ -365,9 +378,9 @@ fn write_status(data_dir: &Path, running: bool, last_event: &str) {
         last_event: last_event.to_string(),
         version: config::APP_VERSION.to_string(),
     };
-    let Ok(json) = serde_json::to_string_pretty(&status) else {
+    let Ok(json) = serde_json::to_vec_pretty(&status) else {
         return;
     };
-    let path = data_dir.join("service_status.json");
-    let _ = std::fs::write(path, json);
+    let _ =
+        crate::core::secure_store::write_bytes(&data_dir.join("service_status.json"), &json, true);
 }

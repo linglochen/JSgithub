@@ -3,6 +3,7 @@
 use crate::core::config::AppConfig;
 use crate::core::download::MirrorProbeResult;
 use crate::core::git_accel::GitMirrorStatus;
+use crate::core::local_proxy::ProxyLogEntry;
 use crate::core::network::{ConnectivityReport, ProbeResult, SpeedResult};
 use crate::core::proxy::ProxyInfo;
 use crate::core::update::UpdateInfo;
@@ -120,6 +121,16 @@ pub struct AppState {
     pub last_refresh_at: Option<Instant>,
     pub pending_elevate_action: String,
 
+    /// GitHub 本地加速代理
+    pub proxy_running: bool,
+    pub proxy_status_text: String,
+    pub proxy_logs: Vec<ProxyLogEntry>,
+    pub proxy_log_view: i32,
+    pub proxy_auto_scroll: bool,
+    pub proxy_detail: Option<ProxyLogEntry>,
+    pub api_timeout_count: u32,
+    pub api_rate_limit_count: u32,
+
     /// GitHub 更新检查/下载状态
     pub update_checking: bool,
     pub update_downloading: bool,
@@ -172,10 +183,32 @@ impl AppState {
             op_running: false,
             last_refresh_at: None,
             pending_elevate_action: String::new(),
+            proxy_running: false,
+            proxy_status_text: "未启用".to_string(),
+            proxy_logs: Vec::new(),
+            proxy_log_view: 0,
+            proxy_auto_scroll: true,
+            proxy_detail: None,
+            api_timeout_count: 0,
+            api_rate_limit_count: 0,
             update_checking: false,
             update_downloading: false,
             last_update_check_at: None,
             pending_update: None,
+        }
+    }
+
+    pub fn push_proxy_log(&mut self, entry: ProxyLogEntry) {
+        if entry.api_kind == 1 {
+            self.api_timeout_count = self.api_timeout_count.saturating_add(1);
+        } else if entry.api_kind == 2 {
+            self.api_rate_limit_count = self.api_rate_limit_count.saturating_add(1);
+        }
+        self.proxy_logs.push(entry);
+        let limit = self.config.proxy_log_limit.clamp(50, 5_000);
+        if self.proxy_logs.len() > limit {
+            let overflow = self.proxy_logs.len() - limit;
+            self.proxy_logs.drain(..overflow);
         }
     }
 

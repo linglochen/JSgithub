@@ -8,7 +8,8 @@ mod win32;
 use crate::core::config::{self, AppConfig};
 use crate::core::service::{self, ServiceEvent};
 use crate::core::{
-    download, fileio, git_accel, hosts, link_watch, logger, network, proxy, update, visit_history,
+    download, fileio, gh_domains, git_accel, hosts, link_watch, local_proxy, logger, network,
+    proxy, update, visit_history, wininet,
 };
 use crate::state::{AppState, ThemeMode};
 use crate::win32::admin::{self, SingleInstanceGuard};
@@ -18,7 +19,7 @@ use slint::{
     CloseRequestResponse, ComponentHandle, ModelRc, PhysicalPosition, PhysicalSize, SharedString,
     VecModel,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,7 +87,7 @@ fn format_four_ver(v: &str) -> String {
         [a, b] => format!("{a}.{b}.0.0"),
         [a, b, c] => format!("{a}.{b}.{c}.0"),
         [a, b, c, d, ..] => format!("{a}.{b}.{c}.{d}"),
-        _ => "1.2.0.0".to_string(),
+        _ => "1.3.0.0".to_string(),
     }
 }
 
@@ -313,7 +314,215 @@ fn sync_settings_to_ui(ui: &MainWindow, cfg: &AppConfig) {
     ui.set_cfg_timeout_str(SharedString::from(format!("{:.1}", cfg.test_timeout_secs)));
     ui.set_cfg_interval_str(SharedString::from(cfg.refresh_interval_hours.to_string()));
     ui.set_cfg_custom_mirrors(SharedString::from(cfg.custom_mirrors.join(" ")));
+    ui.set_cfg_proxy_enabled(cfg.proxy_enabled);
+    ui.set_cfg_proxy_port_str(SharedString::from(cfg.proxy_port.to_string()));
+    ui.set_cfg_proxy_upstream(match cfg.proxy_upstream.as_str() {
+        "system" => 1,
+        "custom" => 2,
+        _ => 0,
+    });
+    ui.set_cfg_proxy_custom_url(SharedString::from(&cfg.proxy_custom_url));
+    ui.set_cfg_proxy_apply_pac(cfg.proxy_apply_pac);
+    ui.set_cfg_proxy_timeout_str(SharedString::from(cfg.proxy_connect_timeout_ms.to_string()));
+    ui.set_cfg_proxy_retries_str(SharedString::from(cfg.proxy_retry_count.to_string()));
+    ui.set_cfg_proxy_log_limit_str(SharedString::from(cfg.proxy_log_limit.to_string()));
+    ui.set_cfg_api_connect_timeout_str(SharedString::from(
+        cfg.api_connect_timeout_secs.to_string(),
+    ));
+    ui.set_cfg_api_read_timeout_str(SharedString::from(cfg.api_read_timeout_secs.to_string()));
+    ui.set_cfg_api_retries_str(SharedString::from(cfg.api_max_retries.to_string()));
     ui.set_cfg_error(SharedString::from(""));
+}
+
+/// 把当前节点表的优选 IP 按域名分组成内置代理线路。
+fn build_proxy_route(state: &Arc<Mutex<AppState>>) -> local_proxy::RouteConfig {
+    let (cfg, pairs, active, probes, speeds) = {
+        let s = state.lock().unwrap();
+        (
+            s.config.clone(),
+            s.raw_pairs.clone(),
+            s.active_hosts_pairs.clone(),
+            s.probe_cache.clone(),
+            s.speed_cache.clone(),
+        )
+    };
+
+    let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+    for (ip, domain) in pairs {
+        if !gh_domains::is_github_host(&domain) {
+            continue;
+        }
+        grouped
+            .entry(domain.to_ascii_lowercase())
+            .or_default()
+            .push(ip);
+    }
+
+    let mut ip_map = HashMap::with_capacity(grouped.len());
+    for (domain, mut ips) in grouped {
+        ips.sort_by(|a, b| {
+            let active_a = active.contains(&(a.clone(), domain.clone()));
+            let active_b = active.contains(&(b.clone(), domain.clone()));
+            let speed_a = speeds
+                .get(&(a.clone(), domain.clone()))
+                .and_then(|r| r.speed_kbps)
+                .unwrap_or(-1.0);
+            let speed_b = speeds
+                .get(&(b.clone(), domain.clone()))
+                .and_then(|r| r.speed_kbps)
+                .unwrap_or(-1.0);
+            let lat_a = probes.get(a).and_then(|p| p.latency_ms).unwrap_or(u32::MAX);
+            let lat_b = probes.get(b).and_then(|p| p.latency_ms).unwrap_or(u32::MAX);
+            active_b
+                .cmp(&active_a)
+                .then(speed_b.total_cmp(&speed_a))
+                .then(lat_a.cmp(&lat_b))
+        });
+        ips.dedup();
+        ips.truncate(8);
+        if !ips.is_empty() {
+            ip_map.insert(domain, ips);
+        }
+    }
+
+    local_proxy::RouteConfig {
+        mode: local_proxy::UpstreamMode::from_str(&cfg.proxy_upstream),
+        custom_url: cfg.proxy_custom_url.clone(),
+        connect_timeout: Duration::from_millis(cfg.proxy_connect_timeout_ms as u64),
+        retries: cfg.proxy_retry_count,
+        ip_map,
+        system_proxy: None,
+        listen_port: 0,
+    }
+}
+
+fn format_byte_count(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / 1024.0 / 1024.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn state_proxy_status_refresh(state: &Arc<Mutex<AppState>>) {
+    let mut s = state.lock().unwrap();
+    if !s.proxy_running {
+        s.proxy_status_text = format!("未启用（系统代理：{}）", wininet::describe_system_proxy());
+    }
+}
+
+fn sync_proxy_to_ui(ui: &MainWindow, state: &Arc<Mutex<AppState>>) {
+    let (rows, running, status, timeout_count, rate_limit_count, auto_scroll, log_view, scroll_req) = {
+        let s = state.lock().unwrap();
+        let rows: Vec<ProxyLogRow> = s
+            .proxy_logs
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| ProxyLogRow {
+                idx: idx as i32,
+                time: SharedString::from(&e.time),
+                app: SharedString::from(&e.app),
+                method: SharedString::from(&e.method),
+                host: SharedString::from(&e.host),
+                url: SharedString::from(&e.url),
+                route: SharedString::from(&e.route),
+                status: SharedString::from(&e.status),
+                status_kind: e.status_kind,
+                latency: SharedString::from(format!("{} ms", e.latency_ms)),
+                speed: SharedString::from(&e.speed_text),
+                result: SharedString::from(&e.result),
+                api_kind: e.api_kind,
+            })
+            .collect();
+        (
+            rows,
+            s.proxy_running,
+            s.proxy_status_text.clone(),
+            s.api_timeout_count,
+            s.api_rate_limit_count,
+            s.proxy_auto_scroll,
+            s.proxy_log_view,
+            s.proxy_logs.len() as i32,
+        )
+    };
+    ui.set_proxy_log_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
+    ui.set_proxy_running(running);
+    ui.set_proxy_status(SharedString::from(status));
+    ui.set_proxy_api_timeout(timeout_count as i32);
+    ui.set_proxy_api_limited(rate_limit_count as i32);
+    ui.set_proxy_auto_scroll(auto_scroll);
+    ui.set_proxy_log_view(log_view);
+    if auto_scroll && log_view == 1 {
+        ui.set_proxy_scroll_req(scroll_req);
+    }
+}
+
+fn apply_proxy_runtime(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    tx: &Sender<ServiceEvent>,
+    enable: bool,
+) -> Result<(), String> {
+    let cfg = { state.lock().unwrap().config.clone() };
+    if enable {
+        let route = build_proxy_route(state);
+        let desired_port = cfg.proxy_port;
+        if local_proxy::global_port() != Some(desired_port) {
+            local_proxy::stop_global();
+        }
+        if !local_proxy::is_running() {
+            let handle = local_proxy::ProxyHandle::start(desired_port, tx.clone(), route)
+                .map_err(|e| format!("启动本地加速代理失败：{e}"))?;
+            logger::info(format!("本地加速代理监听 127.0.0.1:{}", handle.port()));
+            local_proxy::install_global(handle);
+        } else {
+            local_proxy::update_global_route(route);
+        }
+        let port = local_proxy::global_port().ok_or_else(|| "本地加速代理未运行".to_string())?;
+        if cfg.proxy_apply_pac {
+            if let Err(e) = wininet::apply_pac(port) {
+                local_proxy::stop_global();
+                return Err(e);
+            }
+        } else if wininet::is_our_pac_active() || wininet::backup_exists() {
+            // 用户关闭“自动应用 PAC”时，必须把之前写入的系统设置还原干净。
+            wininet::restore().map_err(|e| format!("还原系统代理失败：{e}"))?;
+        }
+        {
+            let mut s = state.lock().unwrap();
+            s.proxy_running = true;
+            s.proxy_status_text = format!(
+                "运行中 · 127.0.0.1:{port} · {}",
+                if cfg.proxy_apply_pac {
+                    "GitHub-only PAC 已应用"
+                } else {
+                    "PAC 未启用（请在浏览器/系统手动设置该代理）"
+                }
+            );
+        }
+    } else {
+        local_proxy::stop_global();
+        wininet::restore().map_err(|e| format!("还原系统代理失败：{e}"))?;
+        {
+            let mut s = state.lock().unwrap();
+            s.proxy_running = false;
+            s.proxy_status_text =
+                format!("未启用（系统代理：{}）", wininet::describe_system_proxy());
+        }
+    }
+
+    let new_cfg = {
+        let mut s = state.lock().unwrap();
+        s.config.proxy_enabled = enable;
+        s.config.clone()
+    };
+    if let Err(e) = config::save_config(&new_cfg) {
+        logger::warn(format!("保存代理开关失败：{e}"));
+    }
+    sync_proxy_to_ui(ui, state);
+    Ok(())
 }
 
 fn try_begin_op(
@@ -472,11 +681,28 @@ fn dispatch_disable_or_restore(
     {
         return;
     }
-    let Some(cfg) = try_begin_op(ui, state, cancel, "正在还原原始 hosts…") else {
+    let Some(mut cfg) = try_begin_op(ui, state, cancel, "正在还原原始 hosts…") else {
         return;
     };
+    // 停用后不得在下次启动自动恢复本地代理或后台守护服务。
+    cfg.proxy_enabled = false;
+    cfg.service_enabled = false;
+    {
+        let mut s = state.lock().unwrap();
+        s.config.proxy_enabled = false;
+        s.config.service_enabled = false;
+        s.proxy_running = false;
+    }
+    let _ = config::save_config(&cfg);
     let tx = tx.clone();
-    std::thread::spawn(move || service::run_disable_or_restore(&tx, &cfg));
+    std::thread::spawn(move || {
+        // “停用加速”还原本程序做过的所有系统改动：
+        // hosts、Git 镜像/代理/传输调优、GitHub-only PAC、系统代理与本地代理，
+        // 由 run_disable_or_restore 统一执行；先停后台服务与实时链路守护。
+        link_watch::stop();
+        let _ = win32::service::uninstall();
+        service::run_disable_or_restore(&tx, &cfg);
+    });
 }
 
 fn dispatch_cleanup_temps(
@@ -559,6 +785,10 @@ fn perform_clean_exit(
     };
     let _ = config::save_config(&cfg);
     link_watch::stop();
+    let _ = local_proxy::stop_global();
+    if let Err(e) = wininet::restore() {
+        logger::warn(format!("退出时还原系统代理/PAC 失败：{e}"));
+    }
     if !keep_on_exit && hosts_on && is_adm {
         logger::info("按设置退出前自动还原系统 hosts");
         let _ = hosts::restore_from_backup();
@@ -647,13 +877,12 @@ fn apply_service_setting(
         let removed = win32::service::uninstall();
         if removed.is_ok() {
             let _ = set_service_flag(state, false);
-            let data_dir = config::data_dir();
-            for name in [
-                "service.log",
-                "service_status.json",
-                "service_boot_error.log",
+            for path in [
+                config::service_log_path(),
+                config::service_status_path(),
+                config::log_dir().join("service_boot_error.log"),
             ] {
-                let _ = fileio::force_remove_file(&data_dir.join(name));
+                let _ = fileio::force_remove_file(&path);
             }
         }
         removed
@@ -690,6 +919,11 @@ fn run_uninstall_cleanup() -> Vec<String> {
     let cfg = config::load_config();
     if admin::is_admin() && hosts::restore_from_backup().is_ok() {
         notes.push("hosts 已还原".to_string());
+        let _ = fileio::force_remove_file(std::path::Path::new(hosts::BACKUP_PATH));
+    }
+    match wininet::restore() {
+        Ok(msg) => notes.push(msg),
+        Err(e) => notes.push(format!("系统代理/PAC：{e}")),
     }
     if git_accel::find_git().is_some() {
         let _ = git_accel::disable(&cfg);
@@ -702,36 +936,83 @@ fn run_uninstall_cleanup() -> Vec<String> {
         notes.push("Git 配置已还原".to_string());
     }
 
-    let installed = config::is_installed();
-    let data_dir = config::data_dir();
-    let names = [
-        "config.json",
-        "config.json.broken",
-        "github_hosts.txt",
-        "app.log",
-        "service.log",
-        "service_status.json",
-        "git_mirror_backup.json",
-        "git_tuning_backup.json",
-        "git_proxy_backup.json",
-        "visit_history.json",
-    ];
-    for name in names {
-        let _ = fileio::force_remove_file(&data_dir.join(name));
-    }
-    if installed {
-        let _ = std::fs::remove_dir_all(config::program_data_dir());
+    let _ = local_proxy::stop_global();
+    link_watch::stop();
+    let mut roots: Vec<PathBuf> = vec![config::data_dir(), config::program_data_dir()];
+    if let Some(dir) = config::legacy_local_data_dir() {
+        roots.push(dir);
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let portable_dir = std::path::PathBuf::from(local)
-            .join("LanQiao")
-            .join("JSgithub");
-        if portable_dir != data_dir {
-            let _ = std::fs::remove_dir_all(portable_dir);
+        roots.push(PathBuf::from(local).join("JSgithub"));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        roots.push(PathBuf::from(roaming).join("JSgithub"));
+    }
+    roots.sort();
+    roots.dedup();
+    for dir in &roots {
+        if dir.is_dir() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
-    notes.push("程序数据与备份已清理".to_string());
+    // 旧便携版把数据放在 exe 同目录，只删除本程序已知文件，避免动到用户其他文件。
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in [
+                "config.json",
+                "config.json.broken",
+                "github_hosts.txt",
+                "app.log",
+                "service.log",
+                "service_status.json",
+                "service_boot_error.log",
+                "git_mirror_backup.json",
+                "git_tuning_backup.json",
+                "git_proxy_backup.json",
+                "visit_history.json",
+                "wininet_backup.json",
+                "jsgithub_proxy.pac",
+            ] {
+                let _ = fileio::force_remove_file(&dir.join(name));
+            }
+        }
+    }
+    notes.push("程序数据、日志、备份与系统改动已全部清理".to_string());
     notes
+}
+
+/// 由 SYSTEM 执行的跨用户清理：只删数据目录，不动任何用户注册表。
+fn run_uninstall_sweep() -> Vec<String> {
+    let mut roots: Vec<PathBuf> = vec![config::program_data_dir()];
+    let users_root = std::env::var("SystemDrive")
+        .map(|d| PathBuf::from(format!("{d}\\Users")))
+        .unwrap_or_else(|_| PathBuf::from(r"C:\Users"));
+    if let Ok(entries) = std::fs::read_dir(&users_root) {
+        for entry in entries.flatten() {
+            let profile = entry.path();
+            if !profile.is_dir() {
+                continue;
+            }
+            for rel in [
+                r"AppData\Local\JSgithub",
+                r"AppData\Roaming\JSgithub",
+                r"AppData\Local\LanQiao\JSgithub",
+            ] {
+                roots.push(profile.join(rel));
+            }
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    let mut removed = 0usize;
+    for dir in &roots {
+        if dir.is_dir() && std::fs::remove_dir_all(dir).is_ok() {
+            removed += 1;
+        }
+    }
+    vec![format!(
+        "跨用户数据清理完成：移除 {removed} 个数据目录（原 ProgramData/AppData）"
+    )]
 }
 
 fn main() {
@@ -753,6 +1034,15 @@ fn main() {
         let notes = run_uninstall_cleanup();
         let _ = std::fs::write(
             std::env::temp_dir().join("JSgithub-uninstall.log"),
+            notes.join("\r\n"),
+        );
+        return;
+    }
+
+    if cli.action.as_deref() == Some("uninstall-sweep") {
+        let notes = run_uninstall_sweep();
+        let _ = std::fs::write(
+            std::env::temp_dir().join("JSgithub-uninstall-sweep.log"),
             notes.join("\r\n"),
         );
         return;
@@ -802,6 +1092,21 @@ fn main() {
     sync_columns_to_ui(&ui, &app_state);
     sync_table_to_ui(&ui, &app_state);
     sync_logs_if_changed(&ui, &app_state, true);
+    sync_proxy_to_ui(&ui, &app_state);
+
+    // --- v1.3 本地加速代理：按配置恢复；未启用时清理上次异常退出遗留的 PAC ---
+    if cfg.proxy_enabled {
+        if let Err(e) = apply_proxy_runtime(&ui, &app_state, &svc_tx, true) {
+            logger::warn(format!("启动 GitHub 加速代理失败：{e}"));
+            ui.set_status_is_error(true);
+            ui.set_status_bar_text(SharedString::from(format!("代理启动失败：{e}")));
+        }
+    } else if let Err(e) = wininet::restore() {
+        logger::debug(format!("启动时清理系统代理/PAC：{e}"));
+    } else {
+        state_proxy_status_refresh(&app_state);
+        sync_proxy_to_ui(&ui, &app_state);
+    }
 
     // --- 系统集成状态校正：启动项指向当前 exe；管理员下确保服务与配置一致 ---
     let _ = win32::startup::reconcile(cfg.startup_enabled);
@@ -1242,6 +1547,9 @@ fn main() {
                 s.raw_pairs = pairs;
                 s.rebuild_visible_rows();
             }
+            if local_proxy::is_running() {
+                local_proxy::update_global_route(build_proxy_route(&state));
+            }
             if let Some(ui) = ui_w.upgrade() {
                 sync_table_to_ui(&ui, &state);
             }
@@ -1302,6 +1610,34 @@ fn main() {
                     cfg.test_timeout_secs.max(3.5),
                     &cancel,
                 );
+            });
+        });
+    }
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        ui.on_test_parallel_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let targets: Vec<(String, String)> = {
+                let s = state.lock().unwrap();
+                s.visible_rows
+                    .iter()
+                    .map(|r| (r.ip.clone(), r.domain.clone()))
+                    .collect()
+            };
+            if targets.is_empty() {
+                return;
+            }
+            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在同步进行延迟与真实下载测速…")
+            else {
+                return;
+            };
+            let tx = tx.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                service::run_test_all_parallel(&tx, targets, cfg.test_timeout_secs, &cancel);
             });
         });
     }
@@ -1719,6 +2055,7 @@ fn main() {
     }
     {
         let state = app_state.clone();
+        let tx = svc_tx.clone();
         let ui_w = ui.as_weak();
         ui.on_settings_save_clicked(move || {
             let Some(ui) = ui_w.upgrade() else { return };
@@ -1770,6 +2107,72 @@ fn main() {
                 }
                 custom_mirrors.push(download::normalize_prefix(t));
             }
+            let proxy_port = match ui.get_cfg_proxy_port_str().trim().parse::<u16>() {
+                Ok(v) if v >= 1024 => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from("代理端口须在 1024 ~ 65535 之间"));
+                    return;
+                }
+            };
+            let proxy_upstream = match ui.get_cfg_proxy_upstream() {
+                1 => "system",
+                2 => "custom",
+                _ => "builtin",
+            };
+            let proxy_custom_url = ui.get_cfg_proxy_custom_url().trim().to_string();
+            if proxy_upstream == "custom"
+                && !(proxy_custom_url.starts_with("http://")
+                    || proxy_custom_url.starts_with("https://")
+                    || proxy_custom_url.starts_with("socks5://")
+                    || proxy_custom_url.starts_with("socks5h://"))
+            {
+                ui.set_cfg_error(SharedString::from(
+                    "自定义上游须以 http://、https:// 或 socks5:// 开头",
+                ));
+                return;
+            }
+            let proxy_timeout = match ui.get_cfg_proxy_timeout_str().trim().parse::<u32>() {
+                Ok(v) if (1_000..=30_000).contains(&v) => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from("代理连接超时须在 1000 ~ 30000 毫秒之间"));
+                    return;
+                }
+            };
+            let proxy_retries = match ui.get_cfg_proxy_retries_str().trim().parse::<u32>() {
+                Ok(v) if v <= 5 => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from("代理换 IP 重试次数须在 0 ~ 5 之间"));
+                    return;
+                }
+            };
+            let proxy_log_limit = match ui.get_cfg_proxy_log_limit_str().trim().parse::<usize>() {
+                Ok(v) if (50..=5_000).contains(&v) => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from("连接日志上限须在 50 ~ 5000 之间"));
+                    return;
+                }
+            };
+            let api_connect = match ui.get_cfg_api_connect_timeout_str().trim().parse::<u32>() {
+                Ok(v) if (2..=30).contains(&v) => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from("API 连接超时须在 2 ~ 30 秒之间"));
+                    return;
+                }
+            };
+            let api_read = match ui.get_cfg_api_read_timeout_str().trim().parse::<u32>() {
+                Ok(v) if (3..=60).contains(&v) => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from("API 读取超时须在 3 ~ 60 秒之间"));
+                    return;
+                }
+            };
+            let api_retries = match ui.get_cfg_api_retries_str().trim().parse::<u32>() {
+                Ok(v) if v <= 3 => v,
+                _ => {
+                    ui.set_cfg_error(SharedString::from("API 限流重试次数须在 0 ~ 3 之间"));
+                    return;
+                }
+            };
             let new_cfg = {
                 let mut s = state.lock().unwrap();
                 s.config.auto_update_on_enable = ui.get_cfg_auto_update();
@@ -1788,6 +2191,17 @@ fn main() {
                 s.config.test_timeout_secs = timeout;
                 s.config.refresh_interval_hours = interval;
                 s.config.custom_mirrors = custom_mirrors;
+                s.config.proxy_enabled = ui.get_cfg_proxy_enabled();
+                s.config.proxy_port = proxy_port;
+                s.config.proxy_upstream = proxy_upstream.to_string();
+                s.config.proxy_custom_url = proxy_custom_url;
+                s.config.proxy_apply_pac = ui.get_cfg_proxy_apply_pac();
+                s.config.proxy_connect_timeout_ms = proxy_timeout;
+                s.config.proxy_retry_count = proxy_retries;
+                s.config.proxy_log_limit = proxy_log_limit;
+                s.config.api_connect_timeout_secs = api_connect;
+                s.config.api_read_timeout_secs = api_read;
+                s.config.api_max_retries = api_retries;
                 s.config.clone()
             };
             match config::save_config(&new_cfg) {
@@ -1797,6 +2211,11 @@ fn main() {
                     logger::info("设置已保存");
                     ui.set_status_is_error(false);
                     ui.set_status_bar_text(SharedString::from("设置已保存"));
+                    if let Err(e) = apply_proxy_runtime(&ui, &state, &tx, new_cfg.proxy_enabled) {
+                        ui.set_cfg_error(SharedString::from(format!("代理应用失败：{e}")));
+                        ui.set_status_is_error(true);
+                        ui.set_status_bar_text(SharedString::from(format!("代理应用失败：{e}")));
+                    }
                 }
                 Err(e) => ui.set_cfg_error(SharedString::from(format!("保存失败：{e}"))),
             }
@@ -1810,6 +2229,123 @@ fn main() {
         ui.on_settings_clean_temps_clicked(move || {
             if let Some(ui) = ui_w.upgrade() {
                 dispatch_cleanup_temps(&ui, &state, &tx, &cancel);
+            }
+        });
+    }
+
+    // --- GitHub 本地加速代理开关与连接日志 ---
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let ui_w = ui.as_weak();
+        ui.on_proxy_toggle_clicked(move |enabled| {
+            let Some(ui) = ui_w.upgrade() else { return };
+            ui.set_cfg_proxy_enabled(enabled);
+            if let Err(e) = apply_proxy_runtime(&ui, &state, &tx, enabled) {
+                ui.set_cfg_proxy_enabled(!enabled);
+                ui.set_cfg_error(SharedString::from(format!("代理应用失败：{e}")));
+                ui.set_status_is_error(true);
+                ui.set_status_bar_text(SharedString::from(format!("代理应用失败：{e}")));
+                logger::error(format!("代理应用失败：{e}"));
+            } else {
+                ui.set_cfg_error(SharedString::from(""));
+                ui.set_status_is_error(false);
+                ui.set_status_bar_text(SharedString::from(if enabled {
+                    "GitHub 本地加速代理已启动，仅接管 GitHub 域名"
+                } else {
+                    "GitHub 本地加速代理已停止，系统代理已还原"
+                }));
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_proxy_log_view_changed(move |view| {
+            state.lock().unwrap().proxy_log_view = view;
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_proxy_log_view(view);
+                sync_proxy_to_ui(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_proxy_auto_scroll_toggled(move |on| {
+            state.lock().unwrap().proxy_auto_scroll = on;
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_proxy_auto_scroll(on);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_proxy_log_clear(move || {
+            {
+                let mut s = state.lock().unwrap();
+                s.proxy_logs.clear();
+                s.api_timeout_count = 0;
+                s.api_rate_limit_count = 0;
+            }
+            if let Some(ui) = ui_w.upgrade() {
+                sync_proxy_to_ui(&ui, &state);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_proxy_log_detail(move |idx| {
+            let entry = {
+                let s = state.lock().unwrap();
+                s.proxy_logs.get(idx.max(0) as usize).cloned()
+            };
+            let Some(e) = entry else { return };
+            state.lock().unwrap().proxy_detail = Some(e.clone());
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_proxy_detail_title(SharedString::from(format!(
+                    "{} {} · {}",
+                    e.method, e.status, e.host
+                )));
+                ui.set_proxy_detail_url(SharedString::from(&e.url));
+                ui.set_proxy_detail_meta(SharedString::from(format!(
+                    "{} · {}（PID {}）· {} · 建连 {}ms · 总耗时 {}ms · ↑{} ↓{} · {}",
+                    e.time,
+                    e.app,
+                    e.pid,
+                    e.route,
+                    e.latency_ms,
+                    e.duration_ms,
+                    format_byte_count(e.up_bytes),
+                    format_byte_count(e.down_bytes),
+                    e.speed_text
+                )));
+                ui.set_proxy_detail_text(SharedString::from(format!(
+                    "{}\n\n结果：{}",
+                    e.detail, e.result
+                )));
+                ui.set_proxy_detail_visible(true);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_proxy_log_copy_url(move |url| {
+            if let Some(ui) = ui_w.upgrade() {
+                if winpos::copy_text(&url) {
+                    ui.set_status_is_error(false);
+                    ui.set_status_bar_text(SharedString::from("已复制连接 URL"));
+                }
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_proxy_log_bottom(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_proxy_scroll_req(ui.get_proxy_scroll_req().saturating_add(1));
             }
         });
     }
@@ -2005,6 +2541,9 @@ fn main() {
                                 s.raw_pairs = pairs;
                                 s.rebuild_visible_rows();
                             }
+                            if local_proxy::is_running() {
+                                local_proxy::update_global_route(build_proxy_route(&state));
+                            }
                             sync_table_to_ui(&ui, &state);
                         }
                         ServiceEvent::ConnectivityDone(rep) => {
@@ -2051,6 +2590,13 @@ fn main() {
                             }
                             sync_table_to_ui(&ui, &state);
                             sync_engines_to_ui(&ui, &state);
+                            if local_proxy::is_running() {
+                                local_proxy::update_global_route(build_proxy_route(&state));
+                            } else {
+                                state.lock().unwrap().proxy_running = false;
+                            }
+                            state_proxy_status_refresh(&state);
+                            sync_proxy_to_ui(&ui, &state);
                         }
                         ServiceEvent::OpFinished {
                             ok,
@@ -2074,6 +2620,8 @@ fn main() {
                             ui.set_progress_text(SharedString::from(""));
                             ui.set_status_is_error(!ok);
                             ui.set_status_bar_text(SharedString::from(&message));
+                            let st = refresh_service_status(&ui);
+                            ui.set_cfg_service(st.is_running());
                             sync_engines_to_ui(&ui, &state);
                             if toast {
                                 tray::notify(config::APP_TITLE, &message);
@@ -2172,6 +2720,9 @@ fn main() {
                             }
                             sync_table_to_ui(&ui, &state);
                             sync_engines_to_ui(&ui, &state);
+                            if local_proxy::is_running() {
+                                local_proxy::update_global_route(build_proxy_route(&state));
+                            }
                             ui.set_status_is_error(false);
                             ui.set_status_bar_text(SharedString::from(format!(
                                 "链路已自动切换：{domain} {from} → {to}（{latency_ms} ms）"
@@ -2255,6 +2806,13 @@ fn main() {
                             ui.set_update_status(SharedString::from(update_progress_text(
                                 done, total,
                             )));
+                        }
+                        ServiceEvent::ProxyLog(entry) => {
+                            {
+                                let mut s = state.lock().unwrap();
+                                s.push_proxy_log(entry);
+                            }
+                            sync_proxy_to_ui(&ui, &state);
                         }
                         ServiceEvent::UpdateDownloadDone { result } => {
                             state.lock().unwrap().update_downloading = false;

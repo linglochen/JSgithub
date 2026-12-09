@@ -173,7 +173,15 @@ pub struct WriteReport {
 }
 
 pub fn candidate_path() -> PathBuf {
-    config::data_dir().join(CANDIDATE_FILENAME)
+    config::config_dir().join(CANDIDATE_FILENAME)
+}
+
+fn read_candidate_text(path: &Path) -> Result<String, String> {
+    crate::core::secure_store::read_string(path)
+}
+
+fn write_candidate_text(path: &Path, text: &str) -> Result<(), String> {
+    crate::core::secure_store::write_string(path, text)
 }
 
 /// 校验是否为合法公网 IPv4 / IPv6 地址（拦截私网/回环/链路本地/组播/未指定）
@@ -460,7 +468,19 @@ pub fn hosts_is_readonly() -> bool {
 /// 扫描并清理系统 etc 目录与数据目录中历史遗留的 `.tmp` / `.lqtmp`
 pub fn cleanup_all_stale_temps() -> (usize, usize) {
     let (d1, f1) = fileio::cleanup_stale_temps(Path::new(ETC_DIR), "hosts.");
-    let (d2, f2) = fileio::cleanup_stale_temps(&config::data_dir(), "");
+    let mut d2 = 0;
+    let mut f2 = 0;
+    for dir in [
+        config::data_dir(),
+        config::config_dir(),
+        config::log_dir(),
+        config::data_store_dir(),
+        config::runtime_dir(),
+    ] {
+        let (d, f) = fileio::cleanup_stale_temps(&dir, "");
+        d2 += d;
+        f2 += f;
+    }
     (d1 + d2, f1 + f2)
 }
 
@@ -657,7 +677,7 @@ pub fn parse_pairs(text: &str) -> Vec<(String, String)> {
 pub fn load_candidate_pairs() -> Result<Vec<(String, String)>, String> {
     let path = candidate_path();
     if !path.exists() {
-        fileio::safe_write_bytes(&path, CANDIDATE_TEMPLATE.as_bytes(), true)
+        write_candidate_text(&path, CANDIDATE_TEMPLATE)
             .map_err(|e| format!("生成候选模板失败：{e}"))?;
         logger::info(format!("已自动生成默认候选清单：{}", path.display()));
     }
@@ -669,7 +689,7 @@ pub fn load_candidate_pairs_at(path: &Path) -> Result<Vec<(String, String)>, Str
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let text = fs::read_to_string(path).map_err(|e| format!("读取候选清单失败：{e}"))?;
+    let text = read_candidate_text(path).map_err(|e| format!("读取候选清单失败：{e}"))?;
     Ok(parse_pairs(&text))
 }
 
@@ -678,7 +698,7 @@ pub fn add_candidate_pair(ip: &str, domain: &str) -> Result<(), String> {
     if !path.exists() {
         let _ = load_candidate_pairs()?;
     }
-    let mut text = fs::read_to_string(&path).unwrap_or_default();
+    let mut text = read_candidate_text(&path).unwrap_or_default();
     if !text.ends_with('\n') && !text.is_empty() {
         text.push('\n');
     }
@@ -687,7 +707,7 @@ pub fn add_candidate_pair(ip: &str, domain: &str) -> Result<(), String> {
         ip.trim(),
         domain.trim().to_ascii_lowercase()
     ));
-    fileio::safe_write_bytes(&path, text.as_bytes(), true)
+    write_candidate_text(&path, &text)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -699,7 +719,7 @@ pub fn replace_candidate_pair(
     new_domain: &str,
 ) -> Result<bool, String> {
     let path = candidate_path();
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = read_candidate_text(&path).map_err(|e| e.to_string())?;
     let mut changed = false;
     let mut out = Vec::new();
     for line in text.lines() {
@@ -720,14 +740,14 @@ pub fn replace_candidate_pair(
     }
     if changed {
         let content = out.join("\n") + "\n";
-        fileio::safe_write_bytes(&path, content.as_bytes(), true).map_err(|e| e.to_string())?;
+        write_candidate_text(&path, &content).map_err(|e| e.to_string())?;
     }
     Ok(changed)
 }
 
 pub fn remove_candidate_pairs(targets: &HashSet<(String, String)>) -> Result<usize, String> {
     let path = candidate_path();
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = read_candidate_text(&path).map_err(|e| e.to_string())?;
     let mut kept = Vec::new();
     let mut removed = 0usize;
     for line in text.lines() {
@@ -745,7 +765,7 @@ pub fn remove_candidate_pairs(targets: &HashSet<(String, String)>) -> Result<usi
     }
     if removed > 0 {
         let content = kept.join("\n") + "\n";
-        fileio::safe_write_bytes(&path, content.as_bytes(), true).map_err(|e| e.to_string())?;
+        write_candidate_text(&path, &content).map_err(|e| e.to_string())?;
     }
     Ok(removed)
 }
@@ -759,7 +779,7 @@ pub fn merge_remote_into_local(
     if !path.exists() {
         let _ = load_candidate_pairs()?;
     }
-    let text = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let text = read_candidate_text(&path).map_err(|e| e.to_string())?;
     let original: HashSet<(String, String)> = parse_pairs(&text).into_iter().collect();
     let mut seen = original.clone();
     let mut new_lines = Vec::new();
@@ -781,7 +801,7 @@ pub fn merge_remote_into_local(
     lines.extend(new_lines);
     let pruned = prune_remote_lines(lines);
     let merged_text = pruned.join("\n") + "\n";
-    fileio::safe_write_bytes(&path, merged_text.as_bytes(), true).map_err(|e| e.to_string())?;
+    write_candidate_text(&path, &merged_text).map_err(|e| e.to_string())?;
 
     let merged_set: HashSet<(String, String)> = parse_pairs(&merged_text).into_iter().collect();
     let added = merged_set.difference(&original).count();

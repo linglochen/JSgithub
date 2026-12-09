@@ -1,12 +1,12 @@
 //! 配置管理与内置加速 Profiles（支持损坏自动备份与默认值回填）
 
-use crate::core::{fileio, logger};
+use crate::core::logger;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const APP_VERSION: &str = "1.2.0.0";
+pub const APP_VERSION: &str = "1.3.0.0";
 pub const APP_TITLE: &str = "JSgithub · GitHub 加速器";
 
 pub const DEFAULT_REMOTE_SOURCES: &[&str] = &[
@@ -49,6 +49,28 @@ pub struct AppConfig {
     pub link_watch_interval_ms: u32,
     /// 实时链路单次探测超时（毫秒，100~5000）
     pub link_watch_timeout_ms: u32,
+    /// 启用内置 GitHub 加速代理（仅接管 GitHub 域名）
+    pub proxy_enabled: bool,
+    /// 本地加速代理监听端口（127.0.0.1）
+    pub proxy_port: u16,
+    /// 代理上游：builtin=内置优选 IP / system=复用系统代理 / custom=自定义
+    pub proxy_upstream: String,
+    /// 自定义上游代理（http:// 或 socks5://）
+    pub proxy_custom_url: String,
+    /// 启动代理时自动写入 GitHub-only PAC（退出/停用时还原系统代理）
+    pub proxy_apply_pac: bool,
+    /// 本地代理连接上游超时（毫秒）
+    pub proxy_connect_timeout_ms: u32,
+    /// 本地代理换 IP 重试次数
+    pub proxy_retry_count: u32,
+    /// 连接日志内存上限
+    pub proxy_log_limit: usize,
+    /// GitHub API 连接超时（秒）
+    pub api_connect_timeout_secs: u32,
+    /// GitHub API 读取超时（秒）
+    pub api_read_timeout_secs: u32,
+    /// GitHub API 403/429 限流重试次数
+    pub api_max_retries: u32,
     /// 单次 TCP 443 测速超时（秒）
     pub test_timeout_secs: f64,
     /// 是否对核心域名启用严格 TLS 证书校验
@@ -97,6 +119,17 @@ impl Default for AppConfig {
             link_watch_enabled: true,
             link_watch_interval_ms: 1000,
             link_watch_timeout_ms: 1000,
+            proxy_enabled: false,
+            proxy_port: 17890,
+            proxy_upstream: "builtin".to_string(),
+            proxy_custom_url: String::new(),
+            proxy_apply_pac: true,
+            proxy_connect_timeout_ms: 8000,
+            proxy_retry_count: 2,
+            proxy_log_limit: 500,
+            api_connect_timeout_secs: 6,
+            api_read_timeout_secs: 10,
+            api_max_retries: 1,
             test_timeout_secs: 2.0,
             strict_tls_verify: true,
             tls_failure_fallback: true,
@@ -129,6 +162,32 @@ impl AppConfig {
         self.refresh_interval_hours = self.refresh_interval_hours.min(168);
         self.link_watch_interval_ms = self.link_watch_interval_ms.clamp(100, 10_000);
         self.link_watch_timeout_ms = self.link_watch_timeout_ms.clamp(100, 5_000);
+        self.proxy_port = self.proxy_port.clamp(1024, 65_535);
+        if !matches!(
+            self.proxy_upstream.as_str(),
+            "builtin" | "system" | "custom"
+        ) {
+            self.proxy_upstream = "builtin".to_string();
+        }
+        self.proxy_custom_url = self.proxy_custom_url.trim().to_string();
+        if self.proxy_custom_url.len() > 256 {
+            self.proxy_custom_url.truncate(256);
+        }
+        if self.proxy_upstream == "custom"
+            && !(self.proxy_custom_url.starts_with("http://")
+                || self.proxy_custom_url.starts_with("https://")
+                || self.proxy_custom_url.starts_with("socks5://")
+                || self.proxy_custom_url.starts_with("socks5h://"))
+        {
+            self.proxy_custom_url.clear();
+            self.proxy_upstream = "builtin".to_string();
+        }
+        self.proxy_connect_timeout_ms = self.proxy_connect_timeout_ms.clamp(1_000, 30_000);
+        self.proxy_retry_count = self.proxy_retry_count.min(5);
+        self.proxy_log_limit = self.proxy_log_limit.clamp(50, 5_000);
+        self.api_connect_timeout_secs = self.api_connect_timeout_secs.clamp(2, 30);
+        self.api_read_timeout_secs = self.api_read_timeout_secs.clamp(3, 60);
+        self.api_max_retries = self.api_max_retries.min(3);
         self.tls_candidate_limit = self.tls_candidate_limit.clamp(1, 10);
         self.selection_https_max_candidates = self.selection_https_max_candidates.clamp(1, 6);
         self.selection_https_timeout = self.selection_https_timeout.clamp(1.0, 15.0);
@@ -179,12 +238,9 @@ impl AppConfig {
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 const INSTALL_REG_KEY: &str = r"SOFTWARE\LanQiao\JSgithub";
+const LEGACY_DIR_NAME: &str = "JSgithub";
 
 /// 安装版由 MSI 写入 HKLM 标记；便携版无此键。
-pub fn is_installed() -> bool {
-    installed_data_dir().is_some()
-}
-
 pub fn installed_data_dir() -> Option<PathBuf> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
     use winreg::RegKey;
@@ -197,41 +253,158 @@ pub fn installed_data_dir() -> Option<PathBuf> {
     if !mode.eq_ignore_ascii_case("installed") {
         return None;
     }
-    let dir: String = key.get_value("DataDir").ok()?;
+    let dir: String = key
+        .get_value("DataDir")
+        .unwrap_or_else(|_| program_data_dir().display().to_string());
     Some(PathBuf::from(dir))
 }
 
+/// v1.2 及更早版本的安装版数据目录（仅用于迁移与卸载清理）。
 pub fn program_data_dir() -> PathBuf {
     std::env::var("ProgramData")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData"))
         .join("LanQiao")
-        .join("JSgithub")
+        .join(LEGACY_DIR_NAME)
 }
 
-/// 获取可写的数据目录：安装版用 ProgramData；便携版优先 exe 同目录，不可写则降级 LocalAppData。
+/// v1.2 便携版曾经使用的 LocalAppData 兜底目录（仅用于迁移）。
+pub fn legacy_local_data_dir() -> Option<PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|local| PathBuf::from(local).join("LanQiao").join(LEGACY_DIR_NAME))
+}
+
+/// 统一的用户数据根目录：`%LOCALAPPDATA%\JSgithub`。
+///
+/// 所有运行数据都收拢到这里，并按用途分目录：
+/// - `config\`  配置、节点清单与各类备份（AES-256 加密）
+/// - `log\`     运行日志 / 服务日志（纯文本，便于排障）
+/// - `data\`    访问记录、服务状态（加密）
+/// - `runtime\`  PAC 等必须交给系统读取的临时运行时文件
 pub fn data_dir() -> PathBuf {
     DATA_DIR
         .get_or_init(|| {
-            if let Some(d) = installed_data_dir() {
-                let _ = fs::create_dir_all(&d);
-                return d;
-            }
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    if is_dir_writable(dir) {
-                        return dir.to_path_buf();
-                    }
-                }
-            }
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                let d = PathBuf::from(local).join("LanQiao").join("JSgithub");
-                let _ = fs::create_dir_all(&d);
-                return d;
-            }
-            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            let root = default_data_root();
+            ensure_layout(&root);
+            migrate_legacy_data(&root);
+            root
         })
         .clone()
+}
+
+fn default_data_root() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join(LEGACY_DIR_NAME);
+        }
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        if !roaming.trim().is_empty() {
+            return PathBuf::from(roaming).join(LEGACY_DIR_NAME);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if is_dir_writable(dir) {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    std::env::temp_dir().join(LEGACY_DIR_NAME)
+}
+
+fn ensure_layout(root: &Path) {
+    for sub in ["config", "log", "data", "runtime"] {
+        let _ = fs::create_dir_all(root.join(sub));
+    }
+}
+
+fn legacy_data_roots(root: &Path) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = installed_data_dir() {
+        roots.push(dir);
+    }
+    roots.push(program_data_dir());
+    if let Some(dir) = legacy_local_data_dir() {
+        roots.push(dir);
+    }
+    roots.push(root.to_path_buf());
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in roots {
+        if dir == root {
+            continue;
+        }
+        if dir.as_os_str().is_empty() || out.contains(&dir) {
+            continue;
+        }
+        out.push(dir);
+    }
+    out
+}
+
+/// 将 v1.2（ProgramData / 便携版 exe 目录 / 旧 LanQiao 目录）的数据迁入新结构。
+/// 仅在新目录尚无 `config\config.json` 时执行；配置文件迁移为密文并删除旧明文。
+fn migrate_legacy_data(root: &Path) {
+    let new_config = root.join("config").join("config.json");
+    if new_config.exists() {
+        return;
+    }
+    let Some(legacy) = legacy_data_roots(root).into_iter().find(|dir| {
+        dir.join("config.json").is_file()
+            || dir.join("github_hosts.txt").is_file()
+            || dir.join("visit_history.json").is_file()
+    }) else {
+        return;
+    };
+
+    let json_files = [
+        "config.json",
+        "config.json.broken",
+        "github_hosts.txt",
+        "git_mirror_backup.json",
+        "git_tuning_backup.json",
+        "git_proxy_backup.json",
+        "wininet_backup.json",
+        "visit_history.json",
+    ];
+    for name in json_files {
+        let src = legacy.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let (sub, target_name) = if name == "visit_history.json" {
+            ("data", name)
+        } else {
+            ("config", name)
+        };
+        let dst = root.join(sub).join(target_name);
+        let _ = crate::core::secure_store::migrate_file(&src, &dst);
+    }
+    let status_src = legacy.join("service_status.json");
+    if status_src.is_file() {
+        let _ = crate::core::secure_store::migrate_file(
+            &status_src,
+            &root.join("data").join("service_status.json"),
+        );
+    }
+
+    // 日志保持纯文本，迁移后删除旧文件，确保旧目录不再残留运行数据。
+    for name in ["app.log", "service.log", "service_boot_error.log"] {
+        let src = legacy.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = root.join("log").join(name);
+        if !dst.exists() && fs::copy(&src, &dst).is_ok() {
+            let _ = fs::remove_file(&src);
+        }
+    }
 }
 
 fn is_dir_writable(dir: &Path) -> bool {
@@ -245,12 +418,40 @@ fn is_dir_writable(dir: &Path) -> bool {
     }
 }
 
+pub fn config_dir() -> PathBuf {
+    data_dir().join("config")
+}
+
+pub fn log_dir() -> PathBuf {
+    data_dir().join("log")
+}
+
+pub fn data_store_dir() -> PathBuf {
+    data_dir().join("data")
+}
+
+pub fn runtime_dir() -> PathBuf {
+    data_dir().join("runtime")
+}
+
 pub fn config_path() -> PathBuf {
-    data_dir().join("config.json")
+    config_dir().join("config.json")
 }
 
 pub fn log_file_path() -> PathBuf {
-    data_dir().join("app.log")
+    log_dir().join("app.log")
+}
+
+pub fn service_log_path() -> PathBuf {
+    log_dir().join("service.log")
+}
+
+pub fn service_status_path() -> PathBuf {
+    data_store_dir().join("service_status.json")
+}
+
+pub fn visit_history_path() -> PathBuf {
+    data_store_dir().join("visit_history.json")
 }
 
 pub fn load_config() -> AppConfig {
@@ -263,7 +464,7 @@ pub fn load_config_at(path: &Path) -> AppConfig {
         let _ = save_config_at(path, &cfg);
         return cfg;
     }
-    match fs::read_to_string(path) {
+    match crate::core::secure_store::read_string(path) {
         Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
             Ok(mut cfg) => {
                 cfg.sanitize();
@@ -279,8 +480,14 @@ pub fn load_config_at(path: &Path) -> AppConfig {
             }
         },
         Err(e) => {
-            logger::warn(format!("读取 config.json 失败（{e}），使用默认配置"));
-            AppConfig::default()
+            logger::warn(format!(
+                "读取/解密 config.json 失败（{e}），已备份并回退默认配置"
+            ));
+            let broken = path.with_extension("json.broken");
+            let _ = fs::copy(path, &broken);
+            let cfg = AppConfig::default();
+            let _ = save_config_at(path, &cfg);
+            cfg
         }
     }
 }
@@ -296,9 +503,7 @@ pub fn save_config_at(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败：{e}"))?;
     }
-    fileio::safe_write_bytes(path, json.as_bytes(), true)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    crate::core::secure_store::write_string(path, &json)
 }
 
 #[cfg(test)]
@@ -324,5 +529,26 @@ mod tests {
         cfg.sanitize();
         assert_eq!(cfg.link_watch_interval_ms, 100);
         assert_eq!(cfg.link_watch_timeout_ms, 5_000);
+    }
+
+    #[test]
+    fn proxy_defaults_are_localhost_safe() {
+        let cfg = AppConfig::default();
+        assert!(!cfg.proxy_enabled);
+        assert_eq!(cfg.proxy_upstream, "builtin");
+        assert!(cfg.proxy_port >= 1024);
+        assert!(cfg.proxy_apply_pac);
+    }
+
+    #[test]
+    fn sanitize_rejects_bad_custom_upstream() {
+        let mut cfg = AppConfig {
+            proxy_upstream: "custom".to_string(),
+            proxy_custom_url: "ftp://example.com".to_string(),
+            ..Default::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.proxy_upstream, "builtin");
+        assert!(cfg.proxy_custom_url.is_empty());
     }
 }

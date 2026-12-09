@@ -8,7 +8,7 @@
 //! codeload.github.com 等），合并去重后写入本机数据目录的 visit_history.json。
 //! 不上传任何数据，也不修改浏览器历史。
 
-use crate::core::{config, fileio};
+use crate::core::config;
 use chrono::{Local, TimeZone};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -118,23 +118,17 @@ struct DbSource {
 }
 
 fn history_file() -> PathBuf {
-    config::data_dir().join("visit_history.json")
+    config::visit_history_path()
 }
 
 fn load_saved() -> Vec<VisitEntry> {
     let path = history_file();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<VisitEntry>>(&text).unwrap_or_default()
+    crate::core::secure_store::read_json::<Vec<VisitEntry>>(&path).unwrap_or_default()
 }
 
 fn save_saved(entries: &[VisitEntry]) -> Result<(), String> {
     let path = history_file();
-    let json =
-        serde_json::to_vec_pretty(entries).map_err(|e| format!("序列化访问记录失败：{e}"))?;
-    fileio::safe_write_bytes(&path, &json, true)
-        .map(|_| ())
+    crate::core::secure_store::write_json(&path, &entries)
         .map_err(|e| format!("写入访问记录失败：{e}"))
 }
 
