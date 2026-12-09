@@ -143,7 +143,7 @@
   - UI：诊断页新增连接日志 `ListView`、详情弹窗、一键到底/自动滚动/清空/复制；设置页新增代理卡片、上游模式、PAC 开关、API 超时与重试；延迟与真实下载并行测速按钮。
   - 版本与发布：Cargo `1.3.0`，exe/界面 `1.3.0.0`；Release workflow 改为固定中文更新日志并上传 `JSgithub.exe`、`JSgithub-1.3.0.0.msi`、`JSgithub-1.3.0.0-setup.exe`。
 - **影响面**：系统代理/PAC、hosts、Git 全局配置、本地代理、诊断页/设置页、MSI 卸载流程、数据目录与所有配置读写路径。
-- **回归验证**：`cargo check` 0 错误；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo test` 37 项全部通过（新增加密回环、篡改拒绝、旧明文升级、PAC 分流、GitHub 域名判定、代理协议解析等）；`cargo fmt` 完成；`cargo build --release` 成功，exe 15,830,528 B、SHA256 `CC4836107BEE7A2BB574D0124CED85306CF801C4C260BA65915A79A08501E6BD`，本地 MSI 7,286,784 B、setup 8,140,567 B。首次启动实拍确认数据目录迁移到 `%LOCALAPPDATA%\JSgithub`，`config/config.json`、`github_hosts.txt`、`visit_history.json`、`service_status.json` 文件头均为 `JSG1`，旧 ProgramData / LanQiao 目录已清除。受当前会话非管理员限制，UAC、服务安装/删除、MSI 安装卸载、真实浏览器 PAC 分流与 SOCKS5 上游需管理员环境复测。
+- **回归验证**：`cargo check` 0 错误；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo test` 37 项全部通过（新增加密回环、篡改拒绝、旧明文升级、PAC 分流、GitHub 域名判定、代理协议解析等）；`cargo fmt` 完成；`cargo build --release` 成功，本地 exe 15,830,528 B、SHA256 `CC4836107BEE7A2BB574D0124CED85306CF801C4C260BA65915A79A08501E6BD`，本地 MSI 7,286,784 B、setup 8,140,567 B。首次启动实拍确认数据目录迁移到 `%LOCALAPPDATA%\JSgithub`，`config/config.json`、`github_hosts.txt`、`visit_history.json`、`service_status.json` 文件头均为 `JSG1`，旧 ProgramData / LanQiao 目录已清除。GitHub Actions 运行 `48218581923` 成功并发布 `v1.3.0.0`：exe 15,845,376 B / SHA256 `79612b5b961b7dd3399c1076be2740fc9748c0f7983ff6415320d5d5c539a4bd`，MSI 7,286,784 B / SHA256 `1caefbb75c11b6222a9ce74e233e4ca3b7390db338ab63186539f605d0f327c6`，setup 8,140,733 B / SHA256 `e1eb027e24e62bdee5365201e41ba0d4750d0dfc7a10fab4197958cd9beae14b`。受当前会话非管理员限制，UAC、服务安装/删除、MSI 安装卸载、真实浏览器 PAC 分流与 SOCKS5 上游需管理员环境复测。
 
 ---
 
