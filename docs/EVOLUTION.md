@@ -167,13 +167,13 @@
 - **变更类型**：缺陷返工 / 交付规范 / 版本升级
 - **触发原因**：v1.4.0.0 发布后实测发现 setup 界面与任务栏图标仍出现黑块、关于页项目地址点击无响应、启动后实测区域与节点测速列仍为空、用户拿到的单文件仍是 1.3 版本；要求按反馈逐项补齐，清理项目遗留文件，统一以 `1.5.0.0` 重新交付。
 - **改了什么**：
-  - 安装器：保留 `HyperlinkTheme.xml` 自定义主题与 `IconFile="icon.ico"`，把 `LogoFile` 改为白底不透明 PNG，避免透明像素在部分渲染路径显示成黑块；MSI 的 `Icon` 表与 `ARPPRODUCTICON` 保持有效。
+  - 安装器：保留 `HyperlinkTheme.xml` 自定义主题与 `IconFile="icon.ico"`，`LogoFile` 维持透明 PNG 并由自定义主题正确渲染，避免透明像素在旧标准主题下显示成黑块；MSI 的 `Icon` 表与 `ARPPRODUCTICON` 保持有效。
   - 关于页：项目地址改为 `Rectangle + TouchArea` 独立点击区域，整段 URL 可点；版权固定在“确定”按钮上方。
   - 启动实测：自动任务顺序改为「五链路连通 → 多源更新列表 → 延迟+真实下载并行测速」，概览页优先出数据；保留 60 秒节流与 `auto_probe_running` 互斥，启动/托盘重新打开都会触发。
   - 版本：Cargo `1.5.0`，exe/界面 `1.5.0.0`；`src/main.rs` 版本兜底改为 `config::APP_VERSION`，所有版本标记与 Release 资产名同步。
   - 交付：项目根目录新增 `交付/`，放入单文件、MSI、setup、`SHA256SUMS.txt` 与交付说明；删除根目录旧 1.3 setup 副本、旧明文配置/日志/节点缓存与 `target/release_assets` 旧 1.4 资产。
 - **影响面**：安装器 UI/图标、关于页、启动自动任务顺序、版本号、交付目录与发布流程。
-- **回归验证**：`cargo fmt` 完成；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo test` 38 项全部通过；`cargo build --release` 成功。本地 exe 15,949,312 B / SHA256 `4075F67E845C8E0336019EC4403170691A9F4BF8C0BE0F05487627B4CB6461A6`，MSI 7,372,800 B / SHA256 `9EE6FEFDB1D3B902C99183FAFD0CE6A542CB0A22BD74C016AD45FA6ADA77E9E2`，setup 8,298,660 B / SHA256 `13AD96F6E74BF81B132A3CE4A4732A4F8E482E3664029CC8A76CFC96D777F840`；三件套与 `SHA256SUMS.txt`、交付说明已放入项目根目录 `交付/`。setup 实拍确认窗口与任务栏图标无黑块；关于页实拍确认版本为 1.5.0.0、项目地址可点、版权位于“确定”上方；启动实拍确认概览五链路实时出数据，状态栏显示 187/190 个节点完成延迟+真实下载测速。受当前会话非管理员限制，UAC、服务停启、MSI 安装/卸载与真实更新替换仍需管理员环境复测。
+- **回归验证**：`cargo fmt` 完成；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo test` 38 项全部通过；`cargo build --release` 成功。本地构建 exe 15,949,312 B / SHA256 `4075F67E845C8E0336019EC4403170691A9F4BF8C0BE0F05487627B4CB6461A6`，MSI 7,372,800 B / SHA256 `9EE6FEFDB1D3B902C99183FAFD0CE6A542CB0A22BD74C016AD45FA6ADA77E9E2`，setup 8,298,660 B / SHA256 `13AD96F6E74BF81B132A3CE4A4732A4F8E482E3664029CC8A76CFC96D777F840`。GitHub Actions 运行 `48266097279` 成功并发布 `v1.5.0.0`：exe 15,959,552 B / SHA256 `7E2345F8F7C54A7CB1FF75C53A7C9522E5965FCDE86B74E57FE866E0A18EF14A`，MSI 7,368,704 B / SHA256 `3CDCA18B19A01DC14E4139C496E5BB76EC8C9F65CF16A21CA5B1A3FB2F232BAE`，setup 8,296,656 B / SHA256 `82A37670CE9ACA97B05CE444497BE465D3DFCB85CE22B49684FD648A87274CBB`；`交付/` 已放入该 Release 的官方资产（便携 exe 重命名为 `JSgithub-1.5.0.0.exe`）与 `SHA256SUMS.txt`、交付说明。setup 实拍确认窗口与任务栏图标无黑块；关于页实拍确认版本为 1.5.0.0、项目地址可点、版权位于“确定”上方；启动实拍确认概览五链路实时出数据，状态栏显示 187/190 个节点完成延迟+真实下载测速。受当前会话非管理员限制，UAC、服务停启、MSI 安装/卸载与真实更新替换仍需管理员环境复测。
 
 ---
 

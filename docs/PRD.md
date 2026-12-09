@@ -1087,7 +1087,7 @@ D:\zcod\GIThubjiasu\
 
 ### v1.5.0.0 补充交付要求
 
-- **安装器图标复检**：setup 继续使用 `installer/HyperlinkTheme.xml`，在 `Window` 上指定 `IconFile="icon.ico"`，并把 `icon.ico` 作为 BA Payload 注入；`LogoFile` 改为白底不透明 PNG，杜绝部分渲染路径把透明像素显示成黑块。MSI 继续保留 `Icon` 表与 `ARPPRODUCTICON`。
+- **安装器图标复检**：setup 继续使用 `installer/HyperlinkTheme.xml`，在 `Window` 上指定 `IconFile="icon.ico"`，并把 `icon.ico` 作为 BA Payload 注入；`LogoFile` 维持透明 PNG，由自定义主题正确渲染，杜绝旧标准主题把透明像素显示成黑块。MSI 继续保留 `Icon` 表与 `ARPPRODUCTICON`。
 - **关于页链接可点击**：项目地址用独立 `Rectangle + TouchArea` 包装，确保点击区域覆盖整段 URL，点击调用系统浏览器打开 `https://github.com/linglochen/JSgithub`。
 - **启动实测顺序**：先跑五条核心链路，让概览页“实测状态”立即出数据；再更新候选列表；最后对合并后的候选做延迟与真实下载并行测速。节点表的延迟列先出结果，速度列随测速进度实时刷新。
 - **交付目录**：项目根目录新增 `交付/`，存放 `JSgithub-1.5.0.0.exe`、`JSgithub-1.5.0.0.msi`、`JSgithub-1.5.0.0-setup.exe`、`SHA256SUMS.txt` 与交付说明；`target/release_assets` 等旧构建目录不再作为交付入口。

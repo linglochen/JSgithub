@@ -64,7 +64,7 @@ jobs:
             - **关于页项目地址**：关于页新增可点击的 GitHub 项目地址，版权信息移至“确定”按钮上方。
 
             ### 修复与优化
-            - 修复 setup.exe 安装界面与任务栏图标黑块/空白：使用自定义 `HyperlinkTheme.xml` 指定 `IconFile`，`LogoFile` 改为白底不透明 PNG；MSI 保留 `Icon` 表与 `ARPPRODUCTICON`。
+            - 修复 setup.exe 安装界面与任务栏图标黑块/空白：使用自定义 `HyperlinkTheme.xml` 指定 `IconFile`，`LogoFile` 由自定义主题正确渲染透明 PNG；MSI 保留 `Icon` 表与 `ARPPRODUCTICON`。
             - 关于页项目地址改为独立点击区域，整段 URL 可点击并跳转系统浏览器。
             - 安装版识别改为读取 HKLM `InstallDir` 并校验当前 exe 路径，避免安装版用户运行便携 exe 时被误判。
             - 加速生效时（`accel_running || hosts_enabled`）概览页绿色人形闪电持续脉冲闪动。
