@@ -6,9 +6,10 @@ use crate::core::git_accel::GitMirrorStatus;
 use crate::core::local_proxy::ProxyLogEntry;
 use crate::core::network::{ConnectivityReport, ProbeResult, SpeedResult};
 use crate::core::proxy::ProxyInfo;
-use crate::core::update::UpdateInfo;
+use crate::core::update::{UpdateInfo, UpdateKind};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
@@ -136,6 +137,14 @@ pub struct AppState {
     pub update_downloading: bool,
     pub last_update_check_at: Option<Instant>,
     pub pending_update: Option<UpdateInfo>,
+    /// 已下载、等待用户确认“是否删除旧版本”的单文件更新包
+    pub pending_update_file: Option<PathBuf>,
+    /// 与已下载更新包绑定的形态，避免检查结果变化后误用替换方式
+    pub pending_update_kind: Option<UpdateKind>,
+
+    /// 启动/重新打开界面时自动刷新节点与实测数据的节流时间
+    pub last_auto_probe_at: Option<Instant>,
+    pub auto_probe_running: bool,
 }
 
 impl AppState {
@@ -195,6 +204,10 @@ impl AppState {
             update_downloading: false,
             last_update_check_at: None,
             pending_update: None,
+            pending_update_file: None,
+            pending_update_kind: None,
+            last_auto_probe_at: None,
+            auto_probe_running: false,
         }
     }
 

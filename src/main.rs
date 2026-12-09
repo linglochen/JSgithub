@@ -585,7 +585,8 @@ fn spawn_update_check(
     }
     let tx = tx.clone();
     std::thread::spawn(move || {
-        let result = update::check_latest(&cfg);
+        let installed = config::is_installed_runtime();
+        let result = update::check_latest(&cfg, installed);
         let _ = tx.send(ServiceEvent::UpdateCheckDone { manual, result });
     });
 }
@@ -602,11 +603,16 @@ fn spawn_update_download(
             return;
         }
         s.update_downloading = true;
+        // 形态与下载任务绑定：后续检查结果变化也不会改变替换方式。
+        s.pending_update_kind = Some(info.kind);
         s.config.clone()
     };
     ui.set_update_busy(true);
     ui.set_update_error(false);
-    ui.set_update_status(SharedString::from("正在下载更新…"));
+    ui.set_update_status(SharedString::from(format!(
+        "正在下载{}…",
+        info.kind.label()
+    )));
     let tx_progress = tx.clone();
     let tx_done = tx.clone();
     std::thread::spawn(move || {
@@ -614,6 +620,60 @@ fn spawn_update_download(
             let _ = tx_progress.send(ServiceEvent::UpdateProgress { done, total });
         });
         let _ = tx_done.send(ServiceEvent::UpdateDownloadDone { result });
+    });
+}
+
+fn spawn_auto_probe(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    tx: &Sender<ServiceEvent>,
+    cancel: &Arc<AtomicBool>,
+) {
+    let cfg = {
+        let mut s = state.lock().unwrap();
+        if s.op_running || s.auto_probe_running {
+            return;
+        }
+        // 同一分钟内重复打开界面不重复发起全量测速，避免窗口切换造成网络风暴。
+        if s.last_auto_probe_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        s.auto_probe_running = true;
+        s.last_auto_probe_at = Some(Instant::now());
+        s.config.clone()
+    };
+    // 自动任务使用独立一轮取消令牌，避免上一次手动取消残留导致刚启动就中止。
+    cancel.store(false, Ordering::Release);
+    ui.set_status_is_error(false);
+    ui.set_status_bar_text(SharedString::from("正在自动更新节点列表并实测链路…"));
+    let tx = tx.clone();
+    let cancel = cancel.clone();
+    let state = state.clone();
+    std::thread::spawn(move || {
+        // 1) 多源更新候选列表（失败时继续使用本地缓存）。
+        if let Err(e) = service::run_update_online(&tx, &cfg, true) {
+            logger::warn(format!("启动自动更新节点列表失败，使用本地缓存：{e}"));
+        }
+        if cancel.load(Ordering::Acquire) {
+            state.lock().unwrap().auto_probe_running = false;
+            return;
+        }
+
+        // 2) 对候选做延迟 + 真实下载测速，填充概览与节点表的实时数据。
+        let targets = hosts::load_candidate_pairs().unwrap_or_default();
+        if !targets.is_empty() && !state.lock().unwrap().op_running {
+            service::run_test_all_parallel(&tx, targets, cfg.test_timeout_secs, &cancel);
+        }
+        if cancel.load(Ordering::Acquire) {
+            state.lock().unwrap().auto_probe_running = false;
+            return;
+        }
+
+        // 3) 五条核心链路的实时连通与网速测试。
+        service::run_connectivity(&tx, &cfg);
+        state.lock().unwrap().auto_probe_running = false;
     });
 }
 
@@ -766,6 +826,90 @@ fn handle_file_drop(ui: &MainWindow, state: &Arc<Mutex<AppState>>, path: PathBuf
             logger::error(format!("读取拖入文件失败：{e}"));
             ui.set_status_is_error(true);
             ui.set_status_bar_text(SharedString::from(format!("读取失败：{e}")));
+        }
+    }
+}
+
+/// 根据“永久不再提示”配置决定是直接退出还是先展示点星弹窗。
+/// 返回 true 表示已开始退出流程；false 表示弹窗已展示、窗口应保持。
+fn request_clean_exit(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    single_guard: &Arc<Mutex<Option<SingleInstanceGuard>>>,
+) -> bool {
+    let disabled = state.lock().unwrap().config.star_prompt_disabled;
+    if disabled {
+        perform_clean_exit(state, single_guard);
+        true
+    } else {
+        winpos::show_main_window();
+        ui.set_star_visible(true);
+        false
+    }
+}
+
+/// 启动更新安装器并退出当前进程。
+fn launch_update_and_exit(
+    ui: &MainWindow,
+    state: &Arc<Mutex<AppState>>,
+    single_guard: &Arc<Mutex<Option<SingleInstanceGuard>>>,
+    downloaded: &std::path::Path,
+    kind: update::UpdateKind,
+    keep_old: bool,
+) {
+    let service_running = win32::service::is_running();
+
+    // 便携版替换的是服务正在运行的同一个 exe：必须先停服并等待文件释放。
+    // 安装版由 MSI 的 ServiceControl 停服，无需在这里处理。
+    if kind.is_portable() && service_running {
+        ui.set_update_status(SharedString::from(
+            "正在停止 GithubJS 守护服务并释放程序文件…",
+        ));
+        if let Err(e) = win32::service::stop_and_wait() {
+            ui.set_update_busy(false);
+            ui.set_update_error(true);
+            ui.set_update_status(SharedString::from(format!("停止守护服务失败：{e}")));
+            logger::error(format!("更新前停止守护服务失败：{e}"));
+            return;
+        }
+        logger::info("更新前已停止 GithubJS 守护服务");
+    }
+
+    match update::launch_installer(downloaded, kind, keep_old, service_running) {
+        Ok(()) => {
+            logger::info(format!(
+                "更新包已就绪（{}，保留旧版本={keep_old}），程序即将退出并完成替换",
+                kind.label()
+            ));
+            ui.set_update_busy(false);
+            ui.set_update_error(false);
+            ui.set_update_status(SharedString::from(if kind.is_portable() {
+                "正在退出并替换单文件版本…"
+            } else {
+                "正在退出并启动安装程序…"
+            }));
+            let state_exit = state.clone();
+            let guard_exit = single_guard.clone();
+            let restart = slint::Timer::default();
+            restart.start(
+                slint::TimerMode::SingleShot,
+                Duration::from_millis(500),
+                move || {
+                    perform_clean_exit(&state_exit, &guard_exit);
+                },
+            );
+            std::mem::forget(restart);
+        }
+        Err(e) => {
+            if kind.is_portable() && service_running {
+                if let Err(restart_err) = win32::service::start() {
+                    logger::warn(format!("更新启动失败后恢复守护服务失败：{restart_err}"));
+                }
+            }
+            ui.set_update_busy(false);
+            ui.set_update_error(true);
+            ui.set_update_status(SharedString::from(format!("启动安装失败：{e}")));
+            logger::error(format!("启动更新脚本失败：{e}"));
         }
     }
 }
@@ -1146,15 +1290,20 @@ fn main() {
     {
         let state = app_state.clone();
         let guard_ref = single_guard.clone();
+        let ui_w = ui.as_weak();
         ui.window().on_close_requested(move || {
+            let Some(ui) = ui_w.upgrade() else {
+                return CloseRequestResponse::KeepWindowShown;
+            };
             let min_to_tray = state.lock().unwrap().config.minimize_to_tray;
             if min_to_tray {
                 winpos::hide_main_window();
                 logger::info("主窗口已最小化至系统托盘");
                 CloseRequestResponse::KeepWindowShown
-            } else {
-                perform_clean_exit(&state, &guard_ref);
+            } else if request_clean_exit(&ui, &state, &guard_ref) {
                 CloseRequestResponse::HideWindow
+            } else {
+                CloseRequestResponse::KeepWindowShown
             }
         });
     }
@@ -2397,6 +2546,116 @@ fn main() {
             }
         });
     }
+    {
+        let state = app_state.clone();
+        let guard = single_guard.clone();
+        let ui_w = ui.as_weak();
+        ui.on_update_confirm_yes_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let path = state.lock().unwrap().pending_update_file.take();
+            if let Some(path) = path {
+                ui.set_update_confirm_visible(false);
+                launch_update_and_exit(
+                    &ui,
+                    &state,
+                    &guard,
+                    &path,
+                    update::UpdateKind::Portable,
+                    false,
+                );
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let guard = single_guard.clone();
+        let ui_w = ui.as_weak();
+        ui.on_update_confirm_no_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let path = state.lock().unwrap().pending_update_file.take();
+            if let Some(path) = path {
+                ui.set_update_confirm_visible(false);
+                launch_update_and_exit(
+                    &ui,
+                    &state,
+                    &guard,
+                    &path,
+                    update::UpdateKind::Portable,
+                    true,
+                );
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let ui_w = ui.as_weak();
+        ui.on_update_confirm_cancel_clicked(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            let path = state.lock().unwrap().pending_update_file.take();
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+            }
+            ui.set_update_confirm_visible(false);
+            ui.set_update_busy(false);
+            ui.set_update_status(SharedString::from("已取消本次更新，当前版本保持不变。"));
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_open_project_clicked(move || {
+            if ui_w.upgrade().is_some() {
+                admin::open_shell("https://github.com/linglochen/JSgithub");
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let guard = single_guard.clone();
+        let ui_w = ui.as_weak();
+        ui.on_star_open_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                admin::open_shell("https://github.com/linglochen/JSgithub");
+                ui.set_star_visible(false);
+                perform_clean_exit(&state, &guard);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let guard = single_guard.clone();
+        let ui_w = ui.as_weak();
+        ui.on_star_disable_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                let cfg = {
+                    let mut s = state.lock().unwrap();
+                    s.config.star_prompt_disabled = true;
+                    s.config.clone()
+                };
+                let _ = config::save_config(&cfg);
+                ui.set_star_visible(false);
+                perform_clean_exit(&state, &guard);
+            }
+        });
+    }
+    {
+        let state = app_state.clone();
+        let guard = single_guard.clone();
+        let ui_w = ui.as_weak();
+        ui.on_star_exit_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_star_visible(false);
+                perform_clean_exit(&state, &guard);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        ui.on_star_cancel_clicked(move || {
+            if let Some(ui) = ui_w.upgrade() {
+                ui.set_star_visible(false);
+            }
+        });
+    }
 
     // --- 诊断日志：分级过滤 + Debug 采集开关 + 复制/打开 ---
     {
@@ -2654,9 +2913,14 @@ fn main() {
                                     ui.set_update_error(false);
                                     ui.set_update_status(SharedString::from(
                                         if info.asset_url.is_some() {
-                                            "可直接下载安装，或前往发布页查看完整说明。"
+                                            format!(
+                                                "已匹配当前运行形态：{}。可直接下载更新，或前往发布页查看完整说明。",
+                                                info.kind.label()
+                                            )
+                                        } else if info.kind.is_portable() {
+                                            "该版本未提供 JSgithub.exe 单文件资产，请前往发布页下载。".to_string()
                                         } else {
-                                            "该版本未提供 exe 资产，请前往发布页下载。"
+                                            "该版本未提供 setup.exe / MSI 安装包，请前往发布页下载。".to_string()
                                         },
                                     ));
                                     ui.set_update_visible(true);
@@ -2818,33 +3082,30 @@ fn main() {
                             state.lock().unwrap().update_downloading = false;
                             match result {
                                 Ok(path) => {
-                                    ui.set_update_busy(false);
-                                    ui.set_update_error(false);
-                                    ui.set_update_status(SharedString::from(
-                                        "更新包已下载，正在重启安装…",
-                                    ));
-                                    match update::launch_installer(&path) {
-                                        Ok(()) => {
-                                            logger::info("更新包已就绪，程序即将退出并完成替换");
-                                            let state_exit = state.clone();
-                                            let guard_exit = guard_ref.clone();
-                                            let restart = slint::Timer::default();
-                                            restart.start(
-                                                slint::TimerMode::SingleShot,
-                                                Duration::from_millis(900),
-                                                move || {
-                                                    perform_clean_exit(&state_exit, &guard_exit);
-                                                },
-                                            );
-                                            std::mem::forget(restart);
-                                        }
-                                        Err(e) => {
-                                            ui.set_update_error(true);
-                                            ui.set_update_status(SharedString::from(format!(
-                                                "启动安装失败：{e}"
-                                            )));
-                                            logger::error(format!("启动更新脚本失败：{e}"));
-                                        }
+                                    let kind = state
+                                        .lock()
+                                        .unwrap()
+                                        .pending_update_kind
+                                        .unwrap_or(update::UpdateKind::Portable);
+                                    if kind.is_portable() {
+                                        // 单文件版：下载完成后先询问是否删除旧版本，
+                                        // 确认后再停服、替换并重启。
+                                        state.lock().unwrap().pending_update_file = Some(path);
+                                        ui.set_update_busy(false);
+                                        ui.set_update_error(false);
+                                        ui.set_update_status(SharedString::from(
+                                            "单文件更新包已下载完成，请确认是否删除旧版本。",
+                                        ));
+                                        ui.set_update_confirm_visible(true);
+                                    } else {
+                                        ui.set_update_busy(false);
+                                        ui.set_update_error(false);
+                                        ui.set_update_status(SharedString::from(
+                                            "安装包已下载，正在启动安装程序…",
+                                        ));
+                                        launch_update_and_exit(
+                                            &ui, &state, &guard_ref, &path, kind, false,
+                                        );
                                     }
                                 }
                                 Err(e) => {
@@ -2860,7 +3121,10 @@ fn main() {
 
                 while let Ok(cmd) = tray_rx.try_recv() {
                     match cmd {
-                        TrayCommand::ShowWindow => winpos::show_main_window(),
+                        TrayCommand::ShowWindow => {
+                            winpos::show_main_window();
+                            spawn_auto_probe(&ui, &state, &tx, &cancel);
+                        }
                         TrayCommand::EnableAccel => {
                             winpos::show_main_window();
                             dispatch_enable(&ui, &state, &tx, &cancel, false);
@@ -2878,7 +3142,9 @@ fn main() {
                                 admin::open_path(&p);
                             }
                         }
-                        TrayCommand::Exit => perform_clean_exit(&state, &guard_ref),
+                        TrayCommand::Exit => {
+                            let _ = request_clean_exit(&ui, &state, &guard_ref);
+                        }
                     }
                 }
 
@@ -2897,8 +3163,10 @@ fn main() {
             Duration::from_millis(240),
             move || {
                 if let Some(ui) = ui_w.upgrade() {
-                    if ui.get_accel_running() {
+                    if ui.get_accel_running() || ui.get_hosts_enabled() {
                         ui.set_bolt_flash(!ui.get_bolt_flash());
+                    } else if ui.get_bolt_flash() {
+                        ui.set_bolt_flash(false);
                     }
                 }
             },
@@ -3047,6 +3315,25 @@ fn main() {
         spawn_update_check(&ui, &app_state, &svc_tx, false);
     } else {
         app_state.lock().unwrap().last_update_check_at = Some(Instant::now());
+    }
+
+    // --- 每次启动自动刷新节点列表、测速并实测五条链路 ---
+    {
+        let state = app_state.clone();
+        let tx = svc_tx.clone();
+        let cancel = cancel_token.clone();
+        let ui_w = ui.as_weak();
+        let probe = slint::Timer::default();
+        probe.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(1_500),
+            move || {
+                if let Some(ui) = ui_w.upgrade() {
+                    spawn_auto_probe(&ui, &state, &tx, &cancel);
+                }
+            },
+        );
+        std::mem::forget(probe);
     }
 
     let _ = ui.run();

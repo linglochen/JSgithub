@@ -14,6 +14,10 @@
     <MajorUpgrade DowngradeErrorMessage="已安装更新版本的 JSgithub，请先卸载后再安装。" />
     <MediaTemplate EmbedCab="yes" />
 
+    <Icon Id="ProductIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="JSgithub" />
     </StandardDirectory>

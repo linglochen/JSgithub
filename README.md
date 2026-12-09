@@ -20,23 +20,25 @@
 - **全环境容错**：自动清理只读属性；原子替换失败时回退原地覆写；hosts 完全锁死时自动降级为 Git 镜像加速。失败不留 `.tmp` 残留。
 - **Git 镜像加速**：自动测速并写入 `url.<mirror>.insteadOf`，保留 `pushInsteadOf` 让 push 仍走官方；修改前备份，失败自动回滚。
 - **下载加速**：把 GitHub 仓库 / Release / Raw / Blob 链接转换为镜像直链；镜像测速会校验 ZIP 魔数，过滤“假 200”广告页。
-- **GitHub 更新**：启动时自动检查一次 Release；设置中可配置运行期间自动检查间隔；状态栏提供「检查更新」；直连失败时自动切换到可用加速链路，下载 exe 后自动替换并重启。
+- **GitHub 更新**：启动时自动检查一次 Release；设置中可配置运行期间自动检查间隔；状态栏提供「检查更新」；直连失败时自动切换到可用加速链路。便携版只下载 `JSgithub.exe` 单文件，安装版只下载 setup/MSI 安装包，两种形态不会串用更新资产。
+- **启动即实测**：每次启动或从托盘重新打开界面，自动多源更新 IP 列表、对候选节点做延迟与真实下载测速，并并发实测五条核心链路，概览与节点表不再显示空数据。
 - **GitHub 专属加速代理**：本地 `127.0.0.1` HTTP CONNECT 代理只处理 GitHub 域名，系统其他流量不受影响；上游可选内置优选 IP、复用系统 HTTP/SOCKS 代理或自定义 HTTP/SOCKS5。启用「自动应用 PAC」后只分流 GitHub，停用/退出/卸载按备份精确还原系统代理。
 - **实时链路监测与连接日志**：链路超时立即切换节点，节点列表与实测状态实时刷新；诊断页连接日志记录应用名、URL、延迟、网速、结果，支持请求详情、一键到底、自动滚动与可拖拽滚动条。
 - **并行测速与 API 观测**：延迟测试与真实下载测速同时进行并同时展示；GitHub API 超时/403/429 分类展示，超时与重试次数可在偏好设置调整。
 - **管理员状态按钮**：左侧栏常驻；普通权限红色闪动「以管理员方式运行」，点击弹出 UAC 自动重启；管理员绿色「当前管理员模式」。
 - **系统集成**：设置页可开启 `GithubJS` SYSTEM 守护服务与当前用户开机启动（写 HKCU Run 绝对路径）；关闭服务即停止并删除服务项、服务日志，关闭开机启动即删除启动项，无文件残留。
-- **安装 / 便携双形态**：Release 同时提供便携 `JSgithub.exe`、`JSgithub-1.3.0.0.msi`、`JSgithub-1.3.0.0-setup.exe`；两种形态统一把运行数据放在 `%LOCALAPPDATA%\JSgithub`，卸载自动停服务、删启动项、完整还原 hosts/Git/系统代理/PAC 并清理数据目录。
+- **安装 / 便携双形态**：Release 同时提供便携 `JSgithub.exe`、`JSgithub-1.4.0.0.msi`、`JSgithub-1.4.0.0-setup.exe`；两种形态统一把运行数据放在 `%LOCALAPPDATA%\JSgithub`，卸载自动停服务、删启动项、完整还原 hosts/Git/系统代理/PAC 并清理数据目录。MSI 与 setup 均带应用图标，setup 界面左下角显示 JSgithub 标识。
 - **数据加密**：配置文件（config、节点清单、Git/WinINET 备份、访问记录、服务状态）统一使用 AES-256-CBC 加密，并携带 SHA1 + MD5 双摘要校验；v1.2 明文数据首次运行自动迁移升级。
 - **GitHub 访问记录**：自动识别本机所有主流浏览器（Chrome / Edge / Firefox / Brave / Opera / Vivaldi / 360 / QQ / UC / 搜狗 / 华为等 Chromium 与 Firefox 内核），只筛选可加速的 GitHub 域名并记录访问时间、浏览器、标题、链接与次数；本机保存、可清空，卸载时一并删除。
-- **岚乔 UI**：浅色/深色/跟随系统三态主题，6 页导航、5 列节点表、搜索/排序/列宽拖拽、整窗拖放导入、系统托盘常驻。
+- **岚乔 UI**：浅色/深色/跟随系统三态主题，6 页导航、5 列节点表、搜索/排序/列宽拖拽、整窗拖放导入、系统托盘常驻；加速生效时概览页闪电图标持续闪动。
+- **退出点星**：退出时提示前往 GitHub 点 Star，可直接打开项目页；选择「永久不再提示」后写入加密配置，后续退出不再展示。
 - **便携**：配置、日志、候选与备份统一放在 `%LOCALAPPDATA%\JSgithub`（`config`/`log`/`data`/`runtime` 分类），不污染 exe 目录。
 
 ---
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/linglochen/JSgithub/releases) 下载 `JSgithub.exe`（便携版）、`JSgithub-1.3.0.0.msi` 或 `JSgithub-1.3.0.0-setup.exe`（安装版）。
+1. 从 [Releases](https://github.com/linglochen/JSgithub/releases) 下载 `JSgithub.exe`（便携版）、`JSgithub-1.4.0.0.msi` 或 `JSgithub-1.4.0.0-setup.exe`（安装版）。
 2. 双击运行。首次启用 hosts 加速时，程序会按需弹出 UAC 提权确认。
 3. 点击「一键加速」。如果 hosts 写入受安全软件拦截，程序会自动尝试 Git 镜像降级。
 4. 加速生效后，实时链路守护默认开启；可在「偏好设置 → 实时链路守护」调整探测间隔/超时或关闭。
@@ -75,8 +77,8 @@
 | 形态 | 文件 | 行为 |
 |------|------|------|
 | 便携版 | `JSgithub.exe` | 配置/日志/候选/备份统一在 `%LOCALAPPDATA%\JSgithub`，AES-256 加密 |
-| MSI | `JSgithub-1.3.0.0.msi` | per-machine 安装到 `C:\Program Files\JSgithub`，写 HKLM 安装标记；用户数据仍在 `%LOCALAPPDATA%\JSgithub` |
-| 安装引导 | `JSgithub-1.3.0.0-setup.exe` | WiX Burn 引导，内嵌 MSI，双击安装/卸载 |
+| MSI | `JSgithub-1.4.0.0.msi` | per-machine 安装到 `C:\Program Files\JSgithub`，写 HKLM 安装标记；用户数据仍在 `%LOCALAPPDATA%\JSgithub` |
+| 安装引导 | `JSgithub-1.4.0.0-setup.exe` | WiX Burn 引导，内嵌 MSI，双击安装/卸载 |
 
 卸载流程：关闭正在运行的 JSgithub → 停止并删除 `GithubJS` 服务 → 删除 HKCU 开机启动项 → 停止本地加速代理与链路守护 → 还原 hosts（存在备份时）→ 还原 Git 镜像/代理/调优 → 按备份还原系统代理/PAC → 删除配置、日志、候选、各类备份与 `visit_history.json` → 用户令牌动作清理当前用户数据，SYSTEM 动作跨用户清理 ProgramData/AppData 旧目录 → MSI 删除 Program Files 文件、快捷方式与 HKLM 安装标记。升级安装不会触发数据清理，配置与备份会保留。
 
@@ -87,9 +89,11 @@
 - **启动检查**：每次启动自动请求 GitHub Releases API，检查是否有新版本。
 - **定时检查**：默认每 24 小时检查一次；可在「偏好设置 → GitHub 更新」中修改间隔（0 = 仅启动时检查）。
 - **手动检查**：底部状态栏左侧「检查更新」按钮，或设置页「立即检查」。
-- **链路回退**：检查更新优先直连 `api.github.com`；直连超时或返回异常时，自动改用 gh-proxy 等加速链路。exe 下载同样支持直连 + 多镜像轮询，并校验文件大小与 PE 魔数。
-- **一键更新**：发现新版本后可下载 Release 中的 `JSgithub.exe`，程序会生成替换脚本，退出后自动覆盖旧 exe 并重启。
-- **兜底**：如果 Release 没有 exe 资产或下载失败，可直接打开 GitHub 发布页手动下载。
+- **链路回退**：检查更新优先直连 `api.github.com`；直连超时或返回异常时，自动改用 gh-proxy 等加速链路。更新包下载同样支持直连 + 多镜像轮询，并按类型校验文件大小与 PE / MSI 魔数。
+- **通道隔离**：便携版只认 Release 中的 `JSgithub.exe`；安装版只认 `*-setup.exe` 或 `.msi`。安装版不会下载便携 exe 覆盖 Program Files，便携版也不会误跑安装器。
+- **便携单文件更新**：下载完成后弹窗询问“是否删除旧版本”。选“是”直接覆盖当前 `JSgithub.exe`，不保留旧文件；选“否”先把旧版本备份为 `JSgithub.exe.old` 再替换。开启 `GithubJS` 守护服务时，会先停服并等待文件释放，替换成功后自动恢复服务。
+- **安装版更新**：下载 setup.exe 或 MSI 后，程序退出并启动安装器，由 MSI 的 MajorUpgrade 完成覆盖安装，配置与数据保留。
+- **兜底**：如果 Release 没有当前形态对应的资产或下载失败，可直接打开 GitHub 发布页手动下载。
 
 ![检查更新](docs/update-check.png)
 
@@ -123,8 +127,8 @@ cargo test
 发布新版本：
 
 ```powershell
-git tag v1.3.0.0
-git push origin v1.3.0.0
+git tag v1.4.0.0
+git push origin v1.4.0.0
 ```
 
 推送到 `v*` tag 后，GitHub Actions 会在 Windows runner 上构建并上传 `JSgithub.exe` 便携版、`JSgithub-<版本>.msi` 与 `JSgithub-<版本>-setup.exe` 到对应 Release。
@@ -161,7 +165,8 @@ ui/
 └── window.slint         单文件 Slint UI
 installer/
 ├── Product.wxs          WiX MSI 定义
-└── Bundle.wxs           WiX Burn setup.exe 定义
+├── Bundle.wxs           WiX Burn setup.exe 定义
+└── HyperlinkTheme.xml   Burn 安装界面主题（窗口图标修复）
 ```
 
 ---

@@ -145,6 +145,22 @@
 - **影响面**：系统代理/PAC、hosts、Git 全局配置、本地代理、诊断页/设置页、MSI 卸载流程、数据目录与所有配置读写路径。
 - **回归验证**：`cargo check` 0 错误；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo test` 37 项全部通过（新增加密回环、篡改拒绝、旧明文升级、PAC 分流、GitHub 域名判定、代理协议解析等）；`cargo fmt` 完成；`cargo build --release` 成功，本地 exe 15,830,528 B、SHA256 `CC4836107BEE7A2BB574D0124CED85306CF801C4C260BA65915A79A08501E6BD`，本地 MSI 7,286,784 B、setup 8,140,567 B。首次启动实拍确认数据目录迁移到 `%LOCALAPPDATA%\JSgithub`，`config/config.json`、`github_hosts.txt`、`visit_history.json`、`service_status.json` 文件头均为 `JSG1`，旧 ProgramData / LanQiao 目录已清除。GitHub Actions 运行 `48218581923` 成功并发布 `v1.3.0.0`：exe 15,845,376 B / SHA256 `79612b5b961b7dd3399c1076be2740fc9748c0f7983ff6415320d5d5c539a4bd`，MSI 7,286,784 B / SHA256 `1caefbb75c11b6222a9ce74e233e4ca3b7390db338ab63186539f605d0f327c6`，setup 8,140,733 B / SHA256 `e1eb027e24e62bdee5365201e41ba0d4750d0dfc7a10fab4197958cd9beae14b`。受当前会话非管理员限制，UAC、服务安装/删除、MSI 安装卸载、真实浏览器 PAC 分流与 SOCKS5 上游需管理员环境复测。
 
+## [2026-12-09] 变更 13：安装器图标、更新形态隔离、启动实测与退出点星
+- **变更类型**：缺陷修复 / 更新流程重构 / 交互增强
+- **触发原因**：setup 与 MSI 安装界面左上角图标空白；便携版与安装版更新资产串用；单文件更新需要明确“是否删除旧版本”；开启守护服务时更新会因文件占用失败；启动后概览与节点数据为空；加速生效时闪电不闪；关于页缺少项目地址且版权位置不对；退出缺少点星提示。
+- **改了什么**：
+  - 安装器图标：`installer/Product.wxs` 增加 `Icon` 表与 `ARPPRODUCTICON=ProductIcon`；`installer/Bundle.wxs` 的 `WixStandardBootstrapperApplication` 增加 `LogoFile`，新增 `assets/setup-logo.png`（由 `lanqiao.ico` 128px 渲染）。针对 WiX 5 Burn 窗口/任务栏图标丢失（wixtoolset/issues#8104），新增 `installer/HyperlinkTheme.xml` 并在 `Window` 上指定 `IconFile="icon.ico"`，API 侧把图标作为 BA `Payload` 注入；本地构建与 `release.yml` 统一传入 `IconPath`、`LogoPath`、`ThemePath`。
+  - 更新形态：`config::install_dir()` 读取 HKLM `InstallDir`，`config::is_installed_runtime()` 校验当前 exe 是否位于安装目录；`UpdateInfo.kind` 为 `Portable / InstallerExe / Msi`，便携版只选 `JSgithub.exe`，安装版优先 setup.exe、其次 MSI，不跨形态回退。
+  - 便携更新：下载后弹窗询问是否删除旧版本；选“是”直接覆盖，选“否”保留 `JSgithub.exe.old`，选“取消”删除更新包；下载按 exe `MZ` / MSI OLE 魔数与文件大小校验。
+  - 服务联动：`win32::service::stop_and_wait()` 停服并等待 `STOPPED`；`launch_installer` 在脚本中先停服、替换后 `sc start GithubJS`；主程序启动脚本失败时恢复服务。
+  - 启动实测：`spawn_auto_probe` 在启动 1.5 秒后及从托盘重新打开且距上次超过 60 秒时，依次执行多源更新、延迟+真实下载测速、五链路连通性实测。
+  - 闪电闪动：条件改为 `accel_running || hosts_enabled`，绿色状态持续脉冲。
+  - 关于页：新增可点击项目地址 `https://github.com/linglochen/JSgithub`，版权移至“确定”按钮下方。
+  - 退出点星：新增 `star_prompt_disabled` 配置；真正退出时展示点星弹窗，支持打开项目页、永久不再提示、暂不；更新重启跳过弹窗。
+  - 版本与发布：Cargo `1.4.0`，exe/界面 `1.4.0.0`；Release workflow 更新 v1.4.0.0 中文日志与三类资产。
+- **影响面**：更新检查/下载/替换、守护服务生命周期、启动与托盘交互、关于页/退出流程、MSI/setup 构建与安装界面。
+- **回归验证**：`cargo fmt` 完成；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo test` 38 项全部通过（新增资产通道隔离测试）；`cargo build --release` 成功，本地 exe 15,948,288 B / SHA256 `3A326AA9E934A51770D4274F91452FABC3F2B681C77FD05FAD747FBD6ACEC7BF`，MSI 7,368,704 B / SHA256 `BA74ABDFC763FC2200F990AECED593107E27C128BB0255261FE38F95DADB31DB`，setup 8,297,786 B / SHA256 `9887158C1F0B81108DFFF867150308A04B81C62BC38D9154469479656DDC0982`。MSI 验证 `Icon` 表存在 `ProductIcon`；setup 解包确认 UX 容器包含 `icon.ico`、`thm.xml`、`logo.png` 与 `wixstdba.exe`，`BurnManifest` 中 `icon.ico` 已映射为独立 Payload。受当前会话非管理员限制，UAC、服务停启、MSI 安装/卸载、setup 界面实拍与真实更新替换需管理员环境复测。
+
 ---
 
 ## 二、坑点档案

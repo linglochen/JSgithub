@@ -610,7 +610,7 @@ export component MainWindow inherits Window {
 
     // --- 窗口与导航状态 ---
     in property <string> win-title: "JSgithub · GitHub 加速器";
-    in property <string> app-version: "1.3.0.0";
+    in property <string> app-version: "1.4.0.0";
     in property <string> theme-label: "主题: 自动";
     in property <int> theme-mode: 0; // 0=自动 1=浅色 2=深色
     in property <bool> is-admin: false;
@@ -713,6 +713,11 @@ export component MainWindow inherits Window {
     in property <bool> update-busy: false;
     in property <bool> update-error: false;
     in property <bool> update-has-asset: false;
+    in-out property <bool> update-confirm-visible: false;
+
+    // --- 退出点星弹窗 ---
+    in-out property <bool> star-visible: false;
+    in property <string> project-url: "https://github.com/linglochen/JSgithub";
 
     in property <string> elevate-title: "需要管理员权限";
     in property <string> elevate-desc: "修改系统 hosts 需要管理员权限，或可直接启用免提权 Git 镜像加速。";
@@ -842,6 +847,14 @@ export component MainWindow inherits Window {
     callback update-install-clicked();
     callback update-open-page-clicked();
     callback update-dismiss-clicked();
+    callback update-confirm-yes-clicked();
+    callback update-confirm-no-clicked();
+    callback update-confirm-cancel-clicked();
+    callback open-project-clicked();
+    callback star-open-clicked();
+    callback star-disable-clicked();
+    callback star-exit-clicked();
+    callback star-cancel-clicked();
 
     callback elevate-confirm-uac();
     callback elevate-confirm-degrade();
@@ -1071,7 +1084,7 @@ export component MainWindow inherits Window {
                                                   : Theme.panel;
                                         border-width: 2px;
                                         border-color: root.accel-running ? (root.bolt-flash ? #FFE866 : Theme.accent)
-                                                    : root.hosts-enabled ? Theme.ok
+                                                    : root.hosts-enabled ? (root.bolt-flash ? Theme.ok : Theme.ok-soft)
                                                     : root.git-mirror-on ? Theme.accent
                                                     : Theme.stroke;
                                         animate border-color { duration: 170ms; easing: ease-in-out; }
@@ -1081,10 +1094,10 @@ export component MainWindow inherits Window {
                                             y: (parent.height - self.height) / 2;
                                             icon-size: 28px;
                                             icon-color: root.accel-running ? (root.bolt-flash ? #FFE866 : #FFFFFF)
-                                                      : root.hosts-enabled ? Theme.ok
+                                                      : root.hosts-enabled ? (root.bolt-flash ? #7EE787 : Theme.ok)
                                                       : root.git-mirror-on ? Theme.accent
                                                       : Theme.dim;
-                                            icon-opacity: root.accel-running ? (root.bolt-flash ? 1.0 : 0.28) : 1.0;
+                                            icon-opacity: (root.accel-running || root.hosts-enabled) ? (root.bolt-flash ? 1.0 : 0.28) : 1.0;
                                         }
                                     }
 
@@ -2318,7 +2331,7 @@ export component MainWindow inherits Window {
         }
     }
 
-    // ===== 模态弹窗 1：岚乔统一关于页（不变） =====
+    // ===== 模态弹窗 1：岚乔统一关于页（项目地址 + 底部版权） =====
     if root.about-visible : Rectangle {
         width: 100%; height: 100%; background: #00000066;
         TouchArea { width: 100%; height: 100%; clicked => { root.about-visible = false; } }
@@ -2327,7 +2340,7 @@ export component MainWindow inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: min(430px, parent.width - 40px);
-            height: min(300px, parent.height - 40px);
+            height: min(330px, parent.height - 40px);
             background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
             TouchArea { width: 100%; height: 100%; clicked => {} }
 
@@ -2338,13 +2351,27 @@ export component MainWindow inherits Window {
                 HRule {}
                 HorizontalLayout { spacing: 8px; alignment: center; Text { text: "软件版本"; font-size: 12.5px; font-weight: 600; color: Theme.dim; } Text { text: root.app-version; font-size: 12.5px; color: Theme.text; } }
                 HorizontalLayout { spacing: 8px; alignment: center; Text { text: "开发者"; font-size: 12.5px; font-weight: 600; color: Theme.dim; } Text { text: "岚乔"; font-size: 12.5px; color: Theme.text; } }
+                HorizontalLayout {
+                    spacing: 8px; alignment: center;
+                    Text { text: "项目地址"; font-size: 12.5px; font-weight: 600; color: Theme.dim; }
+                    Text {
+                        text: root.project-url;
+                        font-size: 12.5px;
+                        color: Theme.accent;
+                        TouchArea {
+                            width: 100%; height: 100%;
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.open-project-clicked(); }
+                        }
+                    }
+                }
                 HRule {}
-                Text { text: "Copyright © 2026 岚乔. All rights reserved."; font-size: 10.5px; color: Theme.dim; horizontal-alignment: center; }
                 Rectangle { vertical-stretch: 1; }
                 HorizontalLayout {
                     alignment: center;
                     LqButton { text: "确定"; primary: true; min-w: 88px; btn-height: 30px; clicked => { root.about-visible = false; } }
                 }
+                Text { text: "Copyright © 2026 岚乔. All rights reserved."; font-size: 10.5px; color: Theme.dim; horizontal-alignment: center; }
             }
         }
     }
@@ -2408,6 +2435,76 @@ export component MainWindow inherits Window {
                         clicked => { root.update-install-clicked(); }
                     }
                 }
+            }
+        }
+    }
+
+    // ===== 模态弹窗 6：单文件更新确认（是否删除旧版本） =====
+    if root.update-confirm-visible : Rectangle {
+        width: 100%; height: 100%; background: #00000066;
+        TouchArea { width: 100%; height: 100%; clicked => { root.update-confirm-cancel-clicked(); } }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(470px, parent.width - 48px);
+            height: min(250px, parent.height - 48px);
+            background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+            TouchArea { width: 100%; height: 100%; clicked => {} }
+
+            VerticalLayout {
+                padding: 22px; spacing: 10px;
+                Text { text: "单文件更新已下载"; font-size: 17px; font-weight: 800; color: Theme.text; }
+                HRule {}
+                Text {
+                    text: "是否删除旧版本？";
+                    font-size: 14px; font-weight: 700; color: Theme.text;
+                }
+                Text {
+                    text: "选择“是”：新版本直接覆盖当前 JSgithub.exe，不保留旧文件。\n选择“否”：先把旧版本备份为 JSgithub.exe.old，再替换为新版本。";
+                    font-size: 12px; color: Theme.dim; wrap: word-wrap;
+                }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 8px; alignment: end;
+                    LqButton { text: "取消"; clicked => { root.update-confirm-cancel-clicked(); } }
+                    LqButton { text: "否，保留旧版本"; clicked => { root.update-confirm-no-clicked(); } }
+                    LqButton { text: "是，覆盖旧版本"; primary: true; clicked => { root.update-confirm-yes-clicked(); } }
+                }
+            }
+        }
+    }
+
+    // ===== 模态弹窗 7：退出点星 =====
+    if root.star-visible : Rectangle {
+        width: 100%; height: 100%; background: #00000066;
+        TouchArea { width: 100%; height: 100%; clicked => { root.star-cancel-clicked(); } }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(440px, parent.width - 48px);
+            height: min(270px, parent.height - 48px);
+            background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+            TouchArea { width: 100%; height: 100%; clicked => {} }
+
+            VerticalLayout {
+                padding: 24px; spacing: 10px;
+                Text { text: "⭐ 给 JSgithub 点个 Star 吧"; font-size: 18px; font-weight: 800; color: Theme.text; horizontal-alignment: center; }
+                HRule {}
+                Text {
+                    text: "如果 JSgithub 帮到了你，欢迎到 GitHub 点一个 Star。\n你的支持是持续更新和维护的动力。";
+                    font-size: 12.5px; color: Theme.dim; horizontal-alignment: center; wrap: word-wrap;
+                }
+                Text { text: root.project-url; font-size: 12px; color: Theme.accent; horizontal-alignment: center; }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    spacing: 8px; alignment: center;
+                    LqButton { text: "暂不"; clicked => { root.star-exit-clicked(); } }
+                    LqButton { text: "永久不再提示"; clicked => { root.star-disable-clicked(); } }
+                    LqButton { text: "去 GitHub 点星"; primary: true; clicked => { root.star-open-clicked(); } }
+                }
+                Text { text: "点击“永久不再提示”后将写入配置，下次退出不再展示。"; font-size: 10.5px; color: Theme.dim; horizontal-alignment: center; }
             }
         }
     }

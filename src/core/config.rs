@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const APP_VERSION: &str = "1.3.0.0";
+pub const APP_VERSION: &str = "1.4.0.0";
 pub const APP_TITLE: &str = "JSgithub · GitHub 加速器";
 
 pub const DEFAULT_REMOTE_SOURCES: &[&str] = &[
@@ -93,6 +93,8 @@ pub struct AppConfig {
     pub service_enabled: bool,
     /// 点击关闭按钮时是否最小化到托盘
     pub minimize_to_tray: bool,
+    /// 用户已选择“永久不再提示”退出点星弹窗
+    pub star_prompt_disabled: bool,
     /// Hosts 被彻底锁死或无管理员权限时，一键加速是否自动降级启用 Git 镜像加速
     pub auto_fallback_git_mirror: bool,
     /// 更新候选时是否启用 DoH（AliDNS / DNSPod）实时无污染解析补充全球边缘 IP
@@ -141,6 +143,7 @@ impl Default for AppConfig {
             startup_enabled: false,
             service_enabled: false,
             minimize_to_tray: true,
+            star_prompt_disabled: false,
             auto_fallback_git_mirror: true,
             doh_discovery_enabled: true,
             debug_logging: false,
@@ -257,6 +260,43 @@ pub fn installed_data_dir() -> Option<PathBuf> {
         .get_value("DataDir")
         .unwrap_or_else(|_| program_data_dir().display().to_string());
     Some(PathBuf::from(dir))
+}
+
+/// MSI 安装目录；未安装或键值缺失时返回 `None`。
+pub fn install_dir() -> Option<PathBuf> {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+    use winreg::RegKey;
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let key = hklm
+        .open_subkey_with_flags(INSTALL_REG_KEY, KEY_READ | KEY_WOW64_64KEY)
+        .ok()?;
+    let dir: String = key.get_value("InstallDir").ok()?;
+    if dir.trim().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(dir))
+}
+
+/// 当前进程是否从 MSI 安装目录运行。
+///
+/// 仅凭 HKLM 标记不足以区分：安装版用户也可能直接运行便携 exe。
+/// 因此必须同时确认当前 exe 位于 MSI 的 `InstallDir` 下。
+pub fn is_installed_runtime() -> bool {
+    let Some(dir) = install_dir() else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let exe = exe.canonicalize().unwrap_or(exe);
+    let dir = dir.canonicalize().unwrap_or(dir);
+    let exe = exe.to_string_lossy().to_ascii_lowercase();
+    let mut dir = dir.to_string_lossy().to_ascii_lowercase();
+    while dir.ends_with('\\') || dir.ends_with('/') {
+        dir.pop();
+    }
+    exe == dir || exe.starts_with(&format!("{dir}\\")) || exe.starts_with(&format!("{dir}/"))
 }
 
 /// v1.2 及更早版本的安装版数据目录（仅用于迁移与卸载清理）。

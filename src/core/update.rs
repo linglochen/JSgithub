@@ -33,14 +33,38 @@ pub struct UpdateInfo {
     pub notes: String,
     /// Release 页面
     pub page_url: String,
-    /// 可下载的 exe 资产地址
+    /// 当前运行形态对应的更新包类型
+    pub kind: UpdateKind,
+    /// 可下载的更新资产地址
     pub asset_url: Option<String>,
-    /// exe 资产文件名
+    /// 更新资产文件名
     pub asset_name: Option<String>,
-    /// exe 资产字节数（0=未知）
+    /// 更新资产字节数（0=未知）
     pub asset_size: u64,
     /// 发布时间
     pub published_at: String,
+}
+
+/// 更新包类型：便携单文件 / 安装版 setup / MSI。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateKind {
+    Portable,
+    InstallerExe,
+    Msi,
+}
+
+impl UpdateKind {
+    pub fn is_portable(self) -> bool {
+        matches!(self, Self::Portable)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Portable => "便携单文件",
+            Self::InstallerExe => "安装版 setup",
+            Self::Msi => "MSI 安装包",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,8 +119,12 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
 }
 
 /// 查询 GitHub 最新 Release；直连失败时自动切换加速链路。
+/// `installed` 为 true 时只选择安装版资产，否则只选择便携单文件。
 /// 仓库还没有 Release 时返回 `Ok(None)`。
-pub fn check_latest(cfg: &config::AppConfig) -> Result<Option<UpdateInfo>, String> {
+pub fn check_latest(
+    cfg: &config::AppConfig,
+    installed: bool,
+) -> Result<Option<UpdateInfo>, String> {
     let direct = format!("https://api.github.com/repos/{OWNER}/{REPO}/releases/latest");
     let mut endpoints = vec![(direct.clone(), true)];
     for prefix in mirror_prefixes(cfg).into_iter().take(5) {
@@ -105,7 +133,7 @@ pub fn check_latest(cfg: &config::AppConfig) -> Result<Option<UpdateInfo>, Strin
 
     let mut last_err = String::new();
     for (url, is_direct) in endpoints {
-        match fetch_release(&url, cfg) {
+        match fetch_release(&url, cfg, installed) {
             Ok(Some(info)) => {
                 if !is_direct {
                     logger::info("更新检查已自动切换 GitHub 加速链路");
@@ -138,7 +166,11 @@ pub fn check_latest(cfg: &config::AppConfig) -> Result<Option<UpdateInfo>, Strin
     })
 }
 
-fn fetch_release(url: &str, cfg: &config::AppConfig) -> Result<Option<UpdateInfo>, String> {
+fn fetch_release(
+    url: &str,
+    cfg: &config::AppConfig,
+    installed: bool,
+) -> Result<Option<UpdateInfo>, String> {
     let connect_timeout = Duration::from_secs(cfg.api_connect_timeout_secs.clamp(2, 30) as u64);
     let read_timeout = Duration::from_secs(cfg.api_read_timeout_secs.clamp(3, 60) as u64);
     let agent = ureq::AgentBuilder::new()
@@ -158,7 +190,7 @@ fn fetch_release(url: &str, cfg: &config::AppConfig) -> Result<Option<UpdateInfo
         match resp {
             Ok(r) => {
                 let text = r.into_string().map_err(|e| format!("读取响应失败：{e}"))?;
-                return parse_release(&text);
+                return parse_release(&text, installed);
             }
             Err(ureq::Error::Status(404, _)) => return Ok(None),
             Err(ureq::Error::Status(403, _)) => {
@@ -213,7 +245,7 @@ fn fetch_release(url: &str, cfg: &config::AppConfig) -> Result<Option<UpdateInfo
     Err(last_err)
 }
 
-fn parse_release(text: &str) -> Result<Option<UpdateInfo>, String> {
+fn parse_release(text: &str, installed: bool) -> Result<Option<UpdateInfo>, String> {
     let rel: GhRelease =
         serde_json::from_str(text).map_err(|e| format!("解析更新信息失败：{e}"))?;
 
@@ -233,26 +265,40 @@ fn parse_release(text: &str) -> Result<Option<UpdateInfo>, String> {
         rel.html_url.trim().to_string()
     };
 
-    let mut chosen: Option<&GhAsset> = None;
+    // 严格区分更新通道：便携版只认 JSgithub.exe，安装版只认 setup.exe / MSI。
+    // 绝不允许安装版下载便携 exe 覆盖 Program Files，也绝不允许便携版误跑安装器。
+    let mut portable: Option<&GhAsset> = None;
+    let mut setup: Option<&GhAsset> = None;
+    let mut msi: Option<&GhAsset> = None;
     for asset in &rel.assets {
         let name = asset.name.to_ascii_lowercase();
-        if !name.ends_with(".exe") || asset.browser_download_url.trim().is_empty() {
+        if asset.browser_download_url.trim().is_empty() {
             continue;
         }
-        let score = if name.contains("jsgithub") { 2 } else { 1 };
-        let best_score = chosen
-            .map(|a| {
-                if a.name.to_ascii_lowercase().contains("jsgithub") {
-                    2
-                } else {
-                    1
+        if name.ends_with(".msi") {
+            if msi.is_none() {
+                msi = Some(asset);
+            }
+        } else if name.ends_with(".exe") {
+            if name.contains("setup") {
+                if setup.is_none() {
+                    setup = Some(asset);
                 }
-            })
-            .unwrap_or(0);
-        if chosen.is_none() || score > best_score {
-            chosen = Some(asset);
+            } else if (name == "jsgithub.exe" || name.contains("jsgithub")) && portable.is_none() {
+                portable = Some(asset);
+            }
         }
     }
+
+    let (kind, chosen) = if installed {
+        match (setup, msi) {
+            (Some(a), _) => (UpdateKind::InstallerExe, Some(a)),
+            (None, Some(a)) => (UpdateKind::Msi, Some(a)),
+            (None, None) => (UpdateKind::InstallerExe, None),
+        }
+    } else {
+        (UpdateKind::Portable, portable)
+    };
 
     let mut notes = rel.body.unwrap_or_default();
     if notes.trim().is_empty() {
@@ -266,6 +312,7 @@ fn parse_release(text: &str) -> Result<Option<UpdateInfo>, String> {
         tag,
         notes,
         page_url,
+        kind,
         asset_url: chosen.map(|a| a.browser_download_url.trim().to_string()),
         asset_name: chosen.map(|a| a.name.clone()),
         asset_size: chosen.map(|a| a.size).unwrap_or(0),
@@ -273,26 +320,34 @@ fn parse_release(text: &str) -> Result<Option<UpdateInfo>, String> {
     }))
 }
 
-/// 下载最新 Release 的 exe 资产到临时目录；直连失败时自动轮询加速链路。
+/// 下载当前运行形态对应的更新包到临时目录；直连失败时自动轮询加速链路。
 pub fn download_asset(
     info: &UpdateInfo,
     cfg: &config::AppConfig,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
-    let direct = info
-        .asset_url
-        .as_deref()
-        .ok_or_else(|| "该版本没有提供 exe 资产，请前往发布页手动下载".to_string())?;
+    let direct = info.asset_url.as_deref().ok_or_else(|| {
+        if info.kind.is_portable() {
+            "该版本没有提供 JSgithub.exe 便携资产，请前往发布页手动下载".to_string()
+        } else {
+            "该版本没有提供 setup.exe 或 MSI 安装包，请前往发布页手动下载".to_string()
+        }
+    })?;
     if !direct.starts_with("https://") {
         return Err("更新资产地址不是 HTTPS，已拒绝下载".to_string());
     }
 
-    let raw_name = info.asset_name.as_deref().unwrap_or("JSgithub.exe");
+    let fallback_name = if info.kind.is_portable() {
+        "JSgithub.exe"
+    } else {
+        "JSgithub-setup.exe"
+    };
+    let raw_name = info.asset_name.as_deref().unwrap_or(fallback_name);
     let name = raw_name
         .rsplit(['/', '\\'])
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or("JSgithub.exe");
+        .unwrap_or(fallback_name);
     let dir = std::env::temp_dir().join("JSgithub_update");
     fs::create_dir_all(&dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
     let dest = dir.join(name);
@@ -310,7 +365,7 @@ pub fn download_asset(
     let mut last_err = String::new();
     for (index, url) in urls.iter().enumerate() {
         let _ = fs::remove_file(&dest);
-        match download_once(url, &dest, info.asset_size, &mut progress) {
+        match download_once(url, &dest, info.asset_size, info.kind, &mut progress) {
             Ok(()) => {
                 if index > 0 {
                     logger::info(format!("更新包已通过加速链路下载：{url}"));
@@ -338,6 +393,7 @@ fn download_once(
     url: &str,
     dest: &Path,
     expected: u64,
+    kind: UpdateKind,
     progress: &mut impl FnMut(u64, u64),
 ) -> Result<(), String> {
     let agent = ureq::AgentBuilder::new()
@@ -389,12 +445,22 @@ fn download_once(
             "下载大小不一致（期望 {expected} 字节，实际 {done} 字节）"
         ));
     }
-    let mut head = [0u8; 2];
+    let mut head = [0u8; 8];
     let mut f = fs::File::open(dest).map_err(|e| format!("校验更新文件失败：{e}"))?;
     f.read_exact(&mut head)
         .map_err(|e| format!("校验更新文件失败：{e}"))?;
-    if &head != b"MZ" {
-        return Err("下载内容不是有效的 Windows 程序，已拒绝安装".to_string());
+    match kind {
+        UpdateKind::Portable | UpdateKind::InstallerExe => {
+            if &head[..2] != b"MZ" {
+                return Err("下载内容不是有效的 Windows 程序，已拒绝安装".to_string());
+            }
+        }
+        UpdateKind::Msi => {
+            // MSI 是 OLE 复合文档，魔数 D0 CF 11 E0 A1 B1 1A E1。
+            if head != [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
+                return Err("下载内容不是有效的 MSI 安装包，已拒绝安装".to_string());
+            }
+        }
     }
     Ok(())
 }
@@ -416,40 +482,128 @@ fn push_prefix(out: &mut Vec<String>, prefix: &str) {
     }
 }
 
-/// 生成并启动替换脚本：等待当前进程退出 → 替换 exe → 启动新版本
-pub fn launch_installer(downloaded: &Path) -> Result<(), String> {
+/// 生成并启动更新脚本。
+///
+/// - 便携版：等待当前进程退出 → 停止守护服务释放文件 → 覆盖 `JSgithub.exe`
+///   → 按需保留 `.old` 备份 → 恢复服务 → 启动新版本。
+/// - 安装版：等待当前进程退出 → 启动 setup.exe 或 msiexec，由安装器完成升级。
+pub fn launch_installer(
+    downloaded: &Path,
+    kind: UpdateKind,
+    keep_old: bool,
+    restart_service: bool,
+) -> Result<(), String> {
     if !downloaded.is_file() {
         return Err("更新文件不存在".to_string());
+    }
+    let ext = downloaded
+        .extension()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ext_ok = match kind {
+        UpdateKind::Portable | UpdateKind::InstallerExe => ext == "exe",
+        UpdateKind::Msi => ext == "msi",
+    };
+    if !ext_ok {
+        return Err(format!(
+            "更新包类型与当前运行形态不匹配（{}，期望 .{}），已拒绝执行",
+            downloaded.display(),
+            if kind == UpdateKind::Msi {
+                "msi"
+            } else {
+                "exe"
+            }
+        ));
     }
     let target = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败：{e}"))?;
     let target = target.canonicalize().unwrap_or(target);
     let pid = std::process::id();
     let script = std::env::temp_dir().join(format!("JSgithub_apply_update_{pid}.cmd"));
+    let src = cmd_quoted(downloaded);
+    let dst = cmd_quoted(&target);
 
-    let esc = |p: &Path| p.to_string_lossy().replace('%', "%%");
-    let src = esc(downloaded);
-    let dst = esc(&target);
-    let body = format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         :wait\r\n\
-         tasklist /FI \"PID eq {pid}\" /NH 2>NUL | find \"{pid}\" >NUL\r\n\
-         if not errorlevel 1 (\r\n\
-           ping -n 2 127.0.0.1 >NUL\r\n\
-           goto wait\r\n\
-         )\r\n\
-         attrib -R \"{dst}\" >NUL 2>&1\r\n\
-         move /Y \"{src}\" \"{dst}\" >NUL 2>&1\r\n\
-         if errorlevel 1 copy /Y \"{src}\" \"{dst}\" >NUL 2>&1\r\n\
-         if errorlevel 1 (\r\n\
-           echo update failed > \"%TEMP%\\JSgithub_update_error.txt\"\r\n\
-           start \"\" \"{dst}\"\r\n\
-           del /F /Q \"%~f0\" >NUL 2>&1\r\n\
-           exit /b 1\r\n\
-         )\r\n\
-         start \"\" \"{dst}\"\r\n\
-         del /F /Q \"%~f0\" >NUL 2>&1\r\n"
-    );
+    let body = if kind.is_portable() {
+        let file_name = target
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "JSgithub.exe".to_string());
+        let old = cmd_quoted(&target.with_file_name(format!("{file_name}.old")));
+        let stop_service = if restart_service {
+            "sc stop GithubJS >NUL 2>&1\r\n\
+             for /L %%i in (1,1,30) do (\r\n\
+               sc query GithubJS 2>NUL | find /I \"STOPPED\" >NUL && goto svc_stopped\r\n\
+               ping -n 2 127.0.0.1 >NUL\r\n\
+             )\r\n\
+             :svc_stopped\r\n"
+        } else {
+            ""
+        };
+        let keep_old_cmd = if keep_old {
+            format!(
+                "move /Y {dst} {old} >NUL 2>&1\r\n\
+                 if errorlevel 1 goto fail\r\n"
+            )
+        } else {
+            String::new()
+        };
+        let restore_start = if keep_old {
+            format!("if exist {old} move /Y {old} {dst} >NUL 2>&1\r\nstart \"\" {dst}\r\n")
+        } else {
+            format!("start \"\" {dst}\r\n")
+        };
+        let start_service = if restart_service {
+            "sc start GithubJS >NUL 2>&1\r\n"
+        } else {
+            ""
+        };
+        format!(
+            "@echo off\r\n\
+             setlocal\r\n\
+             :wait\r\n\
+             tasklist /FI \"PID eq {pid}\" /NH 2>NUL | find \"{pid}\" >NUL\r\n\
+             if not errorlevel 1 (\r\n\
+               ping -n 2 127.0.0.1 >NUL\r\n\
+               goto wait\r\n\
+             )\r\n\
+             {stop_service}\
+             attrib -R {dst} >NUL 2>&1\r\n\
+             {keep_old_cmd}\
+             copy /Y {src} {dst} >NUL 2>&1\r\n\
+             if errorlevel 1 goto fail\r\n\
+             del /F /Q {src} >NUL 2>&1\r\n\
+             {start_service}\
+             start \"\" {dst}\r\n\
+             del /F /Q \"%~f0\" >NUL 2>&1\r\n\
+             exit /b 0\r\n\
+             :fail\r\n\
+             echo update failed > \"%TEMP%\\JSgithub_update_error.txt\"\r\n\
+             {restore_start}\
+             del /F /Q \"%~f0\" >NUL 2>&1\r\n\
+             exit /b 1\r\n"
+        )
+    } else {
+        let run = match kind {
+            UpdateKind::InstallerExe => format!("start \"\" {src}\r\n"),
+            UpdateKind::Msi => {
+                format!("start \"\" msiexec.exe /i {src} /passive /norestart\r\n")
+            }
+            UpdateKind::Portable => unreachable!(),
+        };
+        format!(
+            "@echo off\r\n\
+             setlocal\r\n\
+             :wait\r\n\
+             tasklist /FI \"PID eq {pid}\" /NH 2>NUL | find \"{pid}\" >NUL\r\n\
+             if not errorlevel 1 (\r\n\
+               ping -n 2 127.0.0.1 >NUL\r\n\
+               goto wait\r\n\
+             )\r\n\
+             {run}\
+             del /F /Q \"%~f0\" >NUL 2>&1\r\n\
+             exit /b 0\r\n"
+        )
+    };
+
     fs::write(&script, body).map_err(|e| format!("生成更新脚本失败：{e}"))?;
 
     use std::os::windows::process::CommandExt;
@@ -465,6 +619,10 @@ pub fn launch_installer(downloaded: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("启动更新脚本失败：{e}"))?;
     Ok(())
+}
+
+fn cmd_quoted(path: &Path) -> String {
+    format!("\"{}\"", path.to_string_lossy().replace('%', "%%"))
 }
 
 #[cfg(test)]
@@ -510,13 +668,45 @@ mod tests {
             "body": "notes",
             "html_url": "https://github.com/linglochen/JSgithub/releases/tag/v1.0.0.2",
             "assets": [
-                {"name": "JSgithub.exe", "browser_download_url": "https://github.com/linglochen/JSgithub/releases/download/v1.0.0.2/JSgithub.exe", "size": 12345678}
+                {"name": "JSgithub.exe", "browser_download_url": "https://github.com/linglochen/JSgithub/releases/download/v1.0.0.2/JSgithub.exe", "size": 12345678},
+                {"name": "JSgithub-1.0.0.2-setup.exe", "browser_download_url": "https://github.com/linglochen/JSgithub/releases/download/v1.0.0.2/JSgithub-1.0.0.2-setup.exe", "size": 22345678},
+                {"name": "JSgithub-1.0.0.2.msi", "browser_download_url": "https://github.com/linglochen/JSgithub/releases/download/v1.0.0.2/JSgithub-1.0.0.2.msi", "size": 32345678}
             ],
             "published_at": "2026-12-05T00:00:00Z"
         }"#;
-        let info = parse_release(json).unwrap().unwrap();
-        assert_eq!(info.latest, "1.0.0.2");
-        assert_eq!(info.asset_name.as_deref(), Some("JSgithub.exe"));
-        assert_eq!(info.asset_size, 12345678);
+
+        let portable = parse_release(json, false).unwrap().unwrap();
+        assert_eq!(portable.kind, UpdateKind::Portable);
+        assert_eq!(portable.asset_name.as_deref(), Some("JSgithub.exe"));
+
+        let installed = parse_release(json, true).unwrap().unwrap();
+        assert_eq!(installed.kind, UpdateKind::InstallerExe);
+        assert_eq!(
+            installed.asset_name.as_deref(),
+            Some("JSgithub-1.0.0.2-setup.exe")
+        );
+    }
+
+    #[test]
+    fn test_parse_release_never_crosses_channels() {
+        let setup_only = r#"{
+            "tag_name": "v1.0.0.2",
+            "assets": [
+                {"name": "JSgithub-1.0.0.2-setup.exe", "browser_download_url": "https://github.com/x/setup.exe", "size": 1}
+            ]
+        }"#;
+        let portable = parse_release(setup_only, false).unwrap().unwrap();
+        assert_eq!(portable.kind, UpdateKind::Portable);
+        assert!(portable.asset_url.is_none());
+
+        let exe_only = r#"{
+            "tag_name": "v1.0.0.2",
+            "assets": [
+                {"name": "JSgithub.exe", "browser_download_url": "https://github.com/x/JSgithub.exe", "size": 1}
+            ]
+        }"#;
+        let installed = parse_release(exe_only, true).unwrap().unwrap();
+        assert_eq!(installed.kind, UpdateKind::InstallerExe);
+        assert!(installed.asset_url.is_none());
     }
 }

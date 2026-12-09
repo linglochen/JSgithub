@@ -9,9 +9,14 @@
           IconSourceFile="$(var.IconPath)">
 
     <BootstrapperApplication>
+      <!-- WiX 5.0.x 存在 Burn 窗口/任务栏图标丢失问题（wixtoolset/issues#8104）：
+           通过自建 ThemeFile 指定 Window@IconFile，并把图标作为 BA Payload 注入。 -->
       <bal:WixStandardBootstrapperApplication Theme="hyperlinkLicense"
+                                             ThemeFile="$(var.ThemePath)"
+                                             LogoFile="$(var.LogoPath)"
                                              LicenseUrl="https://github.com/linglochen/JSgithub"
                                              SuppressRepair="yes" />
+      <Payload Name="icon.ico" SourceFile="$(var.IconPath)" Compressed="yes" />
     </BootstrapperApplication>
 
     <Chain>

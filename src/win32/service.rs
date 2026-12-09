@@ -15,6 +15,7 @@ const SERVICE_DESC: &str = "以 SYSTEM 权限守护 GitHub 加速链路（JSgith
 const SC_MANAGER_CONNECT: u32 = 0x0001;
 const SC_MANAGER_CREATE_SERVICE: u32 = 0x0002;
 const SERVICE_QUERY_STATUS: u32 = 0x0004;
+const SERVICE_START: u32 = 0x0010;
 const SERVICE_STOP: u32 = 0x0020;
 const DELETE: u32 = 0x0001_0000;
 const SERVICE_ALL_ACCESS: u32 = 0xF01FF;
@@ -37,6 +38,7 @@ const SERVICE_CONFIG_DESCRIPTION: u32 = 1;
 
 const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
 const ERROR_SERVICE_ALREADY_RUNNING: u32 = 1056;
+const ERROR_SERVICE_NOT_ACTIVE: u32 = 1062;
 
 #[repr(C)]
 struct ServiceStatus {
@@ -361,6 +363,60 @@ fn start_service(sc: isize) -> Result<(), String> {
     Ok(())
 }
 
+/// 停止并等待服务完全退出，释放被服务进程占用的 exe 文件。
+/// 服务未安装或已停止时直接返回成功。
+pub fn stop_and_wait() -> Result<(), String> {
+    let state = status();
+    if matches!(state, ServiceState::NotInstalled | ServiceState::Stopped) {
+        return Ok(());
+    }
+    if state == ServiceState::StopPending {
+        return if wait_for_state(ServiceState::Stopped, Duration::from_secs(10)) {
+            Ok(())
+        } else {
+            Err("等待服务停止超时，请关闭占用 JSgithub.exe 的进程后重试".to_string())
+        };
+    }
+    let scm = open_scm(0)?;
+    let sc = match open_service(scm.0, SERVICE_STOP | SERVICE_QUERY_STATUS) {
+        Ok(sc) => sc,
+        Err(ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(()),
+        Err(code) => return Err(format!("打开服务失败（Win32 {code}）")),
+    };
+    let mut buf = ServiceStatus {
+        service_type: SERVICE_WIN32_OWN_PROCESS,
+        current_state: state_code(state),
+        controls_accepted: 0,
+        win32_exit_code: 0,
+        service_specific_exit_code: 0,
+        check_point: 0,
+        wait_hint: 0,
+    };
+    let ok = unsafe { ControlService(sc.0, SERVICE_CONTROL_STOP, &mut buf) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_NOT_ACTIVE && code != ERROR_SERVICE_DOES_NOT_EXIST {
+            return Err(format!("停止服务失败（Win32 {code}）"));
+        }
+    }
+    if wait_for_state(ServiceState::Stopped, Duration::from_secs(10)) {
+        Ok(())
+    } else {
+        Err("等待服务停止超时，请关闭占用 JSgithub.exe 的进程后重试".to_string())
+    }
+}
+
+/// 启动已安装的 GithubJS 服务（用于更新失败时恢复守护）。
+pub fn start() -> Result<(), String> {
+    let scm = open_scm(0)?;
+    let sc = match open_service(scm.0, SERVICE_START | SERVICE_QUERY_STATUS) {
+        Ok(sc) => sc,
+        Err(ERROR_SERVICE_DOES_NOT_EXIST) => return Ok(()),
+        Err(code) => return Err(format!("打开服务失败（Win32 {code}）")),
+    };
+    start_service(sc.0)
+}
+
 /// 停止并删除服务。服务不存在视为成功。
 pub fn uninstall() -> Result<String, String> {
     let scm = open_scm(0)?;
@@ -385,7 +441,7 @@ pub fn uninstall() -> Result<String, String> {
         unsafe {
             ControlService(sc.0, SERVICE_CONTROL_STOP, &mut buf);
         }
-        wait_for_state(ServiceState::Stopped, Duration::from_secs(10));
+        let _ = wait_for_state(ServiceState::Stopped, Duration::from_secs(10));
     }
     let ok = unsafe { DeleteService(sc.0) };
     if ok == 0 {
@@ -408,14 +464,15 @@ fn state_code(state: ServiceState) -> u32 {
     }
 }
 
-fn wait_for_state(target: ServiceState, timeout: Duration) {
+fn wait_for_state(target: ServiceState, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if status() == target {
-            return;
+            return true;
         }
         thread::sleep(Duration::from_millis(150));
     }
+    status() == target
 }
 
 pub const SERVICE_NAME_PUBLIC: &str = SERVICE_NAME;
