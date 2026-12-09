@@ -8,6 +8,7 @@
 
 | 版本号 | 日期 | 作者 |
 |--------|------|------|
+| V 1.5.0.1 | 2026-12-09 | 岚乔 / 用户 |
 | V 1.5.0.0 | 2026-12-09 | 岚乔 / 用户 |
 | V 1.4.0.0 | 2026-12-09 | 岚乔 / 用户 |
 | V 1.3.0.0 | 2026-12-09 | 岚乔 / 用户 |
@@ -699,8 +700,8 @@ Service   = GithubJS
 
 在保留便携单文件 `JSgithub.exe` 的基础上，Release 增加：
 
-- `JSgithub-1.5.0.0.msi`：WiX per-machine MSI，安装到 `C:\Program Files\JSgithub`，写入 `HKLM\SOFTWARE\LanQiao\JSgithub` 安装标记。
-- `JSgithub-1.5.0.0-setup.exe`：WiX Burn 引导程序，内嵌 MSI，提供双击安装/卸载入口。
+- `JSgithub-1.5.0.1.msi`：WiX per-machine MSI，安装到 `C:\Program Files\JSgithub`，写入 `HKLM\SOFTWARE\LanQiao\JSgithub` 安装标记。
+- `JSgithub-1.5.0.1-setup.exe`：WiX Burn 引导程序，内嵌 MSI，提供双击安装/卸载入口。
 
 安装版与便携版统一使用用户数据目录 `%LOCALAPPDATA%\JSgithub`：配置与备份在 `config\`，日志在 `log\`，访问记录与服务状态在 `data\`，PAC 等运行时文件在 `runtime\`。配置文件使用 AES-256-CBC 加密，并携带 SHA1 + MD5 双摘要校验；首次运行自动迁移 v1.2 的 ProgramData / exe 同目录明文数据。
 
@@ -1085,10 +1086,11 @@ D:\zcod\GIThubjiasu\
 - 更新重启流程不展示点星弹窗，避免更新被退出提示打断。
 - 最小化到托盘不视为退出，不触发点星弹窗。
 
-### v1.5.0.0 补充交付要求
+### v1.5.0.0 / v1.5.0.1 补充交付要求
 
 - **安装器图标复检**：setup 继续使用 `installer/HyperlinkTheme.xml`，在 `Window` 上指定 `IconFile="icon.ico"`，并把 `icon.ico` 作为 BA Payload 注入；`LogoFile` 维持透明 PNG，由自定义主题正确渲染，杜绝旧标准主题把透明像素显示成黑块。MSI 继续保留 `Icon` 表与 `ARPPRODUCTICON`。
 - **关于页链接可点击**：项目地址用独立 `Rectangle + TouchArea` 包装，确保点击区域覆盖整段 URL，点击调用系统浏览器打开 `https://github.com/linglochen/JSgithub`。
 - **启动实测顺序**：先跑五条核心链路，让概览页“实测状态”立即出数据；再更新候选列表；最后对合并后的候选做延迟与真实下载并行测速。节点表的延迟列先出结果，速度列随测速进度实时刷新。
-- **交付目录**：项目根目录新增 `交付/`，存放 `JSgithub-1.5.0.0.exe`、`JSgithub-1.5.0.0.msi`、`JSgithub-1.5.0.0-setup.exe`、`SHA256SUMS.txt` 与交付说明；`target/release_assets` 等旧构建目录不再作为交付入口。
+- **交付目录**：项目根目录新增 `交付/`，存放 `JSgithub-1.5.0.1.exe`、`JSgithub-1.5.0.1.msi`、`JSgithub-1.5.0.1-setup.exe`、`SHA256SUMS.txt` 与交付说明；`target/release_assets` 等旧构建目录不再作为交付入口。
+- **单文件更新路径编码修复**：更新脚本正文只保留 ASCII，源文件/目标文件/备份文件/错误文件路径全部通过环境变量传入，避免 `cmd.exe` 按 ANSI 代码页读取 UTF-8 中文路径产生乱码。
 - **版本号发布清单**：`Cargo.toml`、`build.rs`、`src/core/config.rs`、`ui/window.slint`、`README.md`、`.github/workflows/release.yml`、`docs/PRD.md`、`docs/EVOLUTION.md` 与 Release 资产名必须全部同步；`src/main.rs` 的版本兜底改为读取 `config::APP_VERSION`，不再硬编码旧版本。

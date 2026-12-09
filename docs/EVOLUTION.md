@@ -175,6 +175,18 @@
 - **影响面**：安装器 UI/图标、关于页、启动自动任务顺序、版本号、交付目录与发布流程。
 - **回归验证**：`cargo fmt` 完成；`cargo clippy --all-targets -- -D warnings` 0 告警；`cargo test` 38 项全部通过；`cargo build --release` 成功。本地构建 exe 15,949,312 B / SHA256 `4075F67E845C8E0336019EC4403170691A9F4BF8C0BE0F05487627B4CB6461A6`，MSI 7,372,800 B / SHA256 `9EE6FEFDB1D3B902C99183FAFD0CE6A542CB0A22BD74C016AD45FA6ADA77E9E2`，setup 8,298,660 B / SHA256 `13AD96F6E74BF81B132A3CE4A4732A4F8E482E3664029CC8A76CFC96D777F840`。GitHub Actions 运行 `48266097279` 成功并发布 `v1.5.0.0`：exe 15,959,552 B / SHA256 `7E2345F8F7C54A7CB1FF75C53A7C9522E5965FCDE86B74E57FE866E0A18EF14A`，MSI 7,368,704 B / SHA256 `3CDCA18B19A01DC14E4139C496E5BB76EC8C9F65CF16A21CA5B1A3FB2F232BAE`，setup 8,296,656 B / SHA256 `82A37670CE9ACA97B05CE444497BE465D3DFCB85CE22B49684FD648A87274CBB`；`交付/` 已放入该 Release 的官方资产（便携 exe 重命名为 `JSgithub-1.5.0.0.exe`）与 `SHA256SUMS.txt`、交付说明。setup 实拍确认窗口与任务栏图标无黑块；关于页实拍确认版本为 1.5.0.0、项目地址可点、版权位于“确定”上方；启动实拍确认概览五链路实时出数据，状态栏显示 187/190 个节点完成延迟+真实下载测速。受当前会话非管理员限制，UAC、服务停启、MSI 安装/卸载与真实更新替换仍需管理员环境复测。
 
+## [2026-12-09] 变更 15：v1.5.0.1 修复单文件更新在中文路径下的编码错误
+- **变更类型**：缺陷修复 / 交付补丁
+- **触发原因**：用户在 `D:\推推文件\JSgithub.exe` 上执行单文件更新，下载完成后弹出“Windows 找不到文件 `\\.\D:\锟斤拷锟斤拷锟窖┖╂\JSgithub.exe`”。定位为更新脚本以 UTF-8 写入中文路径，而 `cmd.exe` 按系统 ANSI 代码页读取 `.cmd`，中文路径被解码成乱码，`start` 找不到目标文件。
+- **改了什么**：
+  - `core/update::launch_installer` 生成的 `.cmd` 正文改为纯 ASCII，只保留命令与 PID。
+  - 源文件、目标文件、`.old` 备份文件与错误标记文件路径全部通过 `Command::env("JSG_SRC"/"JSG_DST"/"JSG_OLD"/"JSG_ERR")` 传入，由 `cmd.exe` 从 Unicode 环境变量展开，避免批处理文件编码问题。
+  - 增加路径类型校验与替换失败回滚；保留停服/恢复服务逻辑。
+  - 版本升级为 exe/界面/标签/资产 `1.5.0.1`；Cargo 保持 `1.5.0`（沿用 v1.1.0.1 的版本约定）。
+  - 特别说明：1.5.0.0 及更早版本内置的旧更新器仍有此缺陷，用户需手动替换一次 `JSgithub.exe`（或运行 setup/MSI）到 1.5.0.1；之后单文件更新可正常处理中文路径。
+- **影响面**：单文件更新脚本、中文/非 ASCII 路径用户、Release 资产与交付目录。
+- **回归验证**：在 `%TEMP%\测试更新路径` 下用中文目录模拟完整替换流程，确认旧文件备份、新文件覆盖、源文件清理与 `start` 启动均正常；`cargo fmt`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过。本地构建 exe 15,949,824 B / SHA256 `D671AD8CE9E6C070C81F355BB7A20B8060D05B754AB296334E5EFA2A7A1CD890`，MSI 7,372,800 B / SHA256 `A702940F93CD6D77B93C22A844587AD64E86A939F850B04CA783FFBC632F6BDC`，setup 8,300,048 B / SHA256 `C1C6BA9908018EDAA27E62FCDF7FF1A13A980937CF5D8F4CE9D133192F746D73`。发布后以 GitHub Release 资产为准。受当前会话非管理员限制，服务停启、UAC 与 MSI 安装/卸载仍需管理员环境复测。
+
 ---
 
 ## 二、坑点档案

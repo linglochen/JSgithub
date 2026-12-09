@@ -53,7 +53,7 @@ jobs:
         with:
           name: JSgithub ${{ github.ref_name }}
           body: |
-            ## JSgithub v1.5.0.0
+            ## JSgithub v1.5.0.1
 
             ### 新增
             - **更新通道隔离**：便携版只下载 `JSgithub.exe` 单文件，安装版只下载 setup.exe / MSI；两种形态不会串用更新资产。
@@ -69,12 +69,12 @@ jobs:
             - 安装版识别改为读取 HKLM `InstallDir` 并校验当前 exe 路径，避免安装版用户运行便携 exe 时被误判。
             - 加速生效时（`accel_running || hosts_enabled`）概览页绿色人形闪电持续脉冲闪动。
             - 更新下载按类型校验 PE / MSI 魔数与文件大小，直连失败自动轮询加速链路。
-            - v1.5.0.0 为 v1.4.0.0 的完整返工交付：版本号、安装器图标、关于页与启动实测全部重新校验。
+            - v1.5.0.1 修复单文件更新在中文/非 ASCII 路径下的编码错误；v1.5.0.0 为 v1.4.0.0 的完整返工交付。
 
             ### 安装包
             - `JSgithub.exe`：单文件便携版，下载即用。
-            - `JSgithub-1.5.0.0.msi`：MSI 安装包，写入系统 hosts/服务需要管理员权限。
-            - `JSgithub-1.5.0.0-setup.exe`：引导安装程序，自动安装 MSI。
+            - `JSgithub-1.5.0.1.msi`：MSI 安装包，写入系统 hosts/服务需要管理员权限。
+            - `JSgithub-1.5.0.1-setup.exe`：引导安装程序，自动安装 MSI。
 
             请优先使用 setup.exe 或 MSI 安装；升级前建议退出旧版本，安装程序会自动关闭正在运行的 JSgithub。
           files: |

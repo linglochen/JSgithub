@@ -519,15 +519,20 @@ pub fn launch_installer(
     let target = target.canonicalize().unwrap_or(target);
     let pid = std::process::id();
     let script = std::env::temp_dir().join(format!("JSgithub_apply_update_{pid}.cmd"));
-    let src = cmd_quoted(downloaded);
-    let dst = cmd_quoted(&target);
+    // 关键：脚本正文只保留 ASCII，所有可能含中文/空格的路径通过环境变量传入。
+    // cmd.exe 按系统 ANSI 代码页读取 .cmd，直接写入 UTF-8 中文路径会变成乱码。
+    let src = "\"%JSG_SRC%\"";
+    let dst = "\"%JSG_DST%\"";
+    let old = "\"%JSG_OLD%\"";
+    let err = "\"%JSG_ERR%\"";
+    let file_name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "JSgithub.exe".to_string());
+    let old_path = target.with_file_name(format!("{file_name}.old"));
+    let err_path = std::env::temp_dir().join("JSgithub_update_error.txt");
 
     let body = if kind.is_portable() {
-        let file_name = target
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "JSgithub.exe".to_string());
-        let old = cmd_quoted(&target.with_file_name(format!("{file_name}.old")));
         let stop_service = if restart_service {
             "sc stop GithubJS >NUL 2>&1\r\n\
              for /L %%i in (1,1,30) do (\r\n\
@@ -576,7 +581,7 @@ pub fn launch_installer(
              del /F /Q \"%~f0\" >NUL 2>&1\r\n\
              exit /b 0\r\n\
              :fail\r\n\
-             echo update failed > \"%TEMP%\\JSgithub_update_error.txt\"\r\n\
+             echo update failed > {err}\r\n\
              {restore_start}\
              del /F /Q \"%~f0\" >NUL 2>&1\r\n\
              exit /b 1\r\n"
@@ -612,6 +617,10 @@ pub fn launch_installer(
     Command::new("cmd.exe")
         .arg("/C")
         .arg(&script)
+        .env("JSG_SRC", downloaded)
+        .env("JSG_DST", &target)
+        .env("JSG_OLD", &old_path)
+        .env("JSG_ERR", &err_path)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -619,10 +628,6 @@ pub fn launch_installer(
         .spawn()
         .map_err(|e| format!("启动更新脚本失败：{e}"))?;
     Ok(())
-}
-
-fn cmd_quoted(path: &Path) -> String {
-    format!("\"{}\"", path.to_string_lossy().replace('%', "%%"))
 }
 
 #[cfg(test)]
