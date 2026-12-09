@@ -183,9 +183,10 @@
   - 源文件、目标文件、`.old` 备份文件与错误标记文件路径全部通过 `Command::env("JSG_SRC"/"JSG_DST"/"JSG_OLD"/"JSG_ERR")` 传入，由 `cmd.exe` 从 Unicode 环境变量展开，避免批处理文件编码问题。
   - 增加路径类型校验与替换失败回滚；保留停服/恢复服务逻辑。
   - 版本升级为 exe/界面/标签/资产 `1.5.0.1`；Cargo 保持 `1.5.0`（沿用 v1.1.0.1 的版本约定）。
-  - 特别说明：1.5.0.0 及更早版本内置的旧更新器仍有此缺陷，用户需手动替换一次 `JSgithub.exe`（或运行 setup/MSI）到 1.5.0.1；之后单文件更新可正常处理中文路径。
-- **影响面**：单文件更新脚本、中文/非 ASCII 路径用户、Release 资产与交付目录。
-- **回归验证**：在 `%TEMP%\测试更新路径` 下用中文目录模拟完整替换流程，确认旧文件备份、新文件覆盖、源文件清理与 `start` 启动均正常；`cargo fmt`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过。本地构建 exe 15,949,824 B / SHA256 `D671AD8CE9E6C070C81F355BB7A20B8060D05B754AB296334E5EFA2A7A1CD890`，MSI 7,372,800 B / SHA256 `A702940F93CD6D77B93C22A844587AD64E86A939F850B04CA783FFBC632F6BDC`，setup 8,300,048 B / SHA256 `C1C6BA9908018EDAA27E62FCDF7FF1A13A980937CF5D8F4CE9D133192F746D73`。GitHub Actions 运行 `48276432065` 成功并发布 `v1.5.0.1`：exe 15,960,576 B / SHA256 `2A4A32AA3ED768C35ED5C36E05EE1A4BB248DAB2614FD891C91F363CC1B10D34`，MSI 7,368,704 B / SHA256 `6019A00837EEAF537D4385DF8127C9B9A36AD72BE0703BE2B12AACB79ED6F729`，setup 8,296,728 B / SHA256 `6F05ABB334D6AA544CB6B63D13649D21C5AC85C1C2411D98FA95879E25FA36CA`；`交付/` 已更新为该 Release 的官方资产与 `SHA256SUMS.txt`、交付说明。受当前会话非管理员限制，服务停启、UAC 与 MSI 安装/卸载仍需管理员环境复测。
+  - Release 安装包资产改名为 `Setup-<version>.exe`（不带 `JSgithub` 前缀）。旧版更新器按名称中的 `jsgithub` 关键字打分，setup 改名后分数低于 `JSgithub.exe`，不会再被便携版更新器误选；workflow 输出同步改为 `target\wix\Setup-$v.exe`，README/PRD/交付说明同步。
+  - 特别说明：1.5.0.0 及更早版本内置的旧更新器仍有 UTF-8 中文路径缺陷，用户需手动替换一次 `JSgithub.exe`，或在 ASCII 路径/目录联接（junction）下完成一次更新到 1.5.0.1；之后单文件更新可正常处理中文路径。
+- **影响面**：单文件更新脚本、中文/非 ASCII 路径用户、Release 资产命名与交付目录。
+- **回归验证**：在 `%TEMP%\测试更新路径` 下用中文目录模拟完整替换流程，确认旧文件备份、新文件覆盖、源文件清理与 `start` 启动均正常；`cargo fmt`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过。另用 v1.0.0.1 旧 exe 在 `D:\JSgithubOldTest`（ASCII 路径）实测：更新前 1.0.0.1 / 13,118,464 B，点击“立即更新”后自动下载 `JSgithub.exe`（不是 setup），替换为 1.5.0.1 便携版 15,960,576 B，未进入安装流程；随后在 `D:\JSgithub` 用同样的旧 exe 复测通过，启动项与桌面快捷方式已指向新路径。本地构建 exe 15,949,824 B / SHA256 `D671AD8CE9E6C070C81F355BB7A20B8060D05B754AB296334E5EFA2A7A1CD890`，MSI 7,372,800 B / SHA256 `A702940F93CD6D77B93C22A844587AD64E86A939F850B04CA783FFBC632F6BDC`，setup 8,300,048 B / SHA256 `C1C6BA9908018EDAA27E62FCDF7FF1A13A980937CF5D8F4CE9D133192F746D73`。GitHub Actions 运行 `48276432065` 成功并发布 `v1.5.0.1`：exe 15,960,576 B / SHA256 `2A4A32AA3ED768C35ED5C36E05EE1A4BB248DAB2614FD891C91F363CC1B10D34`，MSI 7,368,704 B / SHA256 `6019A00837EEAF537D4385DF8127C9B9A36AD72BE0703BE2B12AACB79ED6F729`，setup 资产 `Setup-1.5.0.1.exe` 8,296,728 B / SHA256 `6F05ABB334D6AA544CB6B63D13649D21C5AC85C1C2411D98FA95879E25FA36CA`；`交付/` 已更新为该 Release 的官方资产与 `SHA256SUMS.txt`、交付说明。受当前会话非管理员限制，服务停启、UAC 与 MSI 安装/卸载仍需管理员环境复测。
 
 ---
 

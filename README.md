@@ -27,7 +27,7 @@
 - **并行测速与 API 观测**：延迟测试与真实下载测速同时进行并同时展示；GitHub API 超时/403/429 分类展示，超时与重试次数可在偏好设置调整。
 - **管理员状态按钮**：左侧栏常驻；普通权限红色闪动「以管理员方式运行」，点击弹出 UAC 自动重启；管理员绿色「当前管理员模式」。
 - **系统集成**：设置页可开启 `GithubJS` SYSTEM 守护服务与当前用户开机启动（写 HKCU Run 绝对路径）；关闭服务即停止并删除服务项、服务日志，关闭开机启动即删除启动项，无文件残留。
-- **安装 / 便携双形态**：Release 同时提供便携 `JSgithub.exe`、`JSgithub-1.5.0.1.msi`、`JSgithub-1.5.0.1-setup.exe`；两种形态统一把运行数据放在 `%LOCALAPPDATA%\JSgithub`，卸载自动停服务、删启动项、完整还原 hosts/Git/系统代理/PAC 并清理数据目录。MSI 与 setup 均带应用图标；setup 使用自定义 `HyperlinkTheme.xml` 指定窗口/任务栏图标，界面左上角显示 JSgithub 标识，不再出现黑块或未知程序图标。
+- **安装 / 便携双形态**：Release 同时提供便携 `JSgithub.exe`、`JSgithub-1.5.0.1.msi`、`Setup-1.5.0.1.exe`；两种形态统一把运行数据放在 `%LOCALAPPDATA%\JSgithub`，卸载自动停服务、删启动项、完整还原 hosts/Git/系统代理/PAC 并清理数据目录。MSI 与 setup 均带应用图标；setup 使用自定义 `HyperlinkTheme.xml` 指定窗口/任务栏图标，界面左上角显示 JSgithub 标识，不再出现黑块或未知程序图标。
 - **数据加密**：配置文件（config、节点清单、Git/WinINET 备份、访问记录、服务状态）统一使用 AES-256-CBC 加密，并携带 SHA1 + MD5 双摘要校验；v1.2 明文数据首次运行自动迁移升级。
 - **GitHub 访问记录**：自动识别本机所有主流浏览器（Chrome / Edge / Firefox / Brave / Opera / Vivaldi / 360 / QQ / UC / 搜狗 / 华为等 Chromium 与 Firefox 内核），只筛选可加速的 GitHub 域名并记录访问时间、浏览器、标题、链接与次数；本机保存、可清空，卸载时一并删除。
 - **岚乔 UI**：浅色/深色/跟随系统三态主题，6 页导航、5 列节点表、搜索/排序/列宽拖拽、整窗拖放导入、系统托盘常驻；加速生效时概览页闪电图标持续闪动。
@@ -38,7 +38,7 @@
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/linglochen/JSgithub/releases) 下载 `JSgithub.exe`（便携版）、`JSgithub-1.5.0.1.msi` 或 `JSgithub-1.5.0.1-setup.exe`（安装版）。
+1. 从 [Releases](https://github.com/linglochen/JSgithub/releases) 下载 `JSgithub.exe`（便携版）、`JSgithub-1.5.0.1.msi` 或 `Setup-1.5.0.1.exe`（安装版）。
 2. 双击运行。首次启用 hosts 加速时，程序会按需弹出 UAC 提权确认。
 3. 点击「一键加速」。如果 hosts 写入受安全软件拦截，程序会自动尝试 Git 镜像降级。
 4. 加速生效后，实时链路守护默认开启；可在「偏好设置 → 实时链路守护」调整探测间隔/超时或关闭。
@@ -46,7 +46,7 @@
 6. 普通权限时左侧栏显示红色闪动「以管理员方式运行」，点击即可 UAC 重启；管理员下显示绿色「当前管理员模式」。
 7. 需要后台守护或开机启动时，在「偏好设置 → 系统集成」打开 `GithubJS` 服务或开机启动。
 
-> 本地交付版本放在项目根目录 `交付/`：`JSgithub-1.5.0.1.exe`（单文件）、`JSgithub-1.5.0.1.msi`、`JSgithub-1.5.0.1-setup.exe`、`SHA256SUMS.txt` 与 `交付说明.txt`。`target/release_assets` 等旧构建目录不再作为交付入口。
+> 本地交付版本放在项目根目录 `交付/`：`JSgithub-1.5.0.1.exe`（单文件）、`JSgithub-1.5.0.1.msi`、`Setup-1.5.0.1.exe`、`SHA256SUMS.txt` 与 `交付说明.txt`。`target/release_assets` 等旧构建目录不再作为交付入口。
 
 > 程序退出默认保留已写入的 hosts 加速，可在「偏好设置 → 运行与托盘」中关闭。
 > 首次写入前会备份原 hosts 到 `C:\Windows\System32\drivers\etc\hosts.github_backup`。
@@ -80,7 +80,7 @@
 |------|------|------|
 | 便携版 | `JSgithub.exe` | 配置/日志/候选/备份统一在 `%LOCALAPPDATA%\JSgithub`，AES-256 加密 |
 | MSI | `JSgithub-1.5.0.1.msi` | per-machine 安装到 `C:\Program Files\JSgithub`，写 HKLM 安装标记；用户数据仍在 `%LOCALAPPDATA%\JSgithub` |
-| 安装引导 | `JSgithub-1.5.0.1-setup.exe` | WiX Burn 引导，内嵌 MSI，双击安装/卸载 |
+| 安装引导 | `Setup-1.5.0.1.exe` | WiX Burn 引导，内嵌 MSI，双击安装/卸载 |
 
 卸载流程：关闭正在运行的 JSgithub → 停止并删除 `GithubJS` 服务 → 删除 HKCU 开机启动项 → 停止本地加速代理与链路守护 → 还原 hosts（存在备份时）→ 还原 Git 镜像/代理/调优 → 按备份还原系统代理/PAC → 删除配置、日志、候选、各类备份与 `visit_history.json` → 用户令牌动作清理当前用户数据，SYSTEM 动作跨用户清理 ProgramData/AppData 旧目录 → MSI 删除 Program Files 文件、快捷方式与 HKLM 安装标记。升级安装不会触发数据清理，配置与备份会保留。
 

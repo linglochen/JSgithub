@@ -46,7 +46,7 @@ jobs:
             -d IconPath=assets\lanqiao.ico -d LogoPath=assets\setup-logo.png `
             -d ThemePath=installer\HyperlinkTheme.xml `
             -ext WixToolset.BootstrapperApplications.wixext `
-            -o "target\wix\JSgithub-$v-setup.exe"
+            -o "target\wix\Setup-$v.exe"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -74,11 +74,11 @@ jobs:
             ### 安装包
             - `JSgithub.exe`：单文件便携版，下载即用。
             - `JSgithub-1.5.0.1.msi`：MSI 安装包，写入系统 hosts/服务需要管理员权限。
-            - `JSgithub-1.5.0.1-setup.exe`：引导安装程序，自动安装 MSI。
+            - `Setup-1.5.0.1.exe`：引导安装程序，自动安装 MSI。
 
             请优先使用 setup.exe 或 MSI 安装；升级前建议退出旧版本，安装程序会自动关闭正在运行的 JSgithub。
           files: |
             target/release/JSgithub.exe
-            target/wix/JSgithub-*-setup.exe
+            target/wix/Setup-*.exe
             target/wix/JSgithub-*.msi
           generate_release_notes: false
