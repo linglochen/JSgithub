@@ -8,6 +8,7 @@
 use crate::core::{config, fileio, gh_domains, logger, secure_store};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const BACKUP_FILE: &str = "wininet_backup.json";
 const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -149,6 +150,7 @@ fn pac_fallback(snapshot: &SystemProxySnapshot) -> Option<String> {
     http_fallback.or(socks_fallback)
 }
 
+#[cfg(test)]
 fn file_url(path: &std::path::Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     let text = text.strip_prefix("//?/").unwrap_or(&text);
@@ -167,20 +169,45 @@ fn file_url(path: &std::path::Path) -> String {
     out
 }
 
-/// 写入 GitHub-only PAC 并指向当前本地代理端口。
+/// 读取用户启用本程序 PAC 之前的非 GitHub 兜底代理（供本地 HTTP PAC 端点生成分流脚本）
+pub fn read_pac_fallback_from_backup_or_system() -> Option<String> {
+    if backup_path().exists() {
+        if let Ok(bak) = secure_store::read_json::<WinInetBackup>(&backup_path()) {
+            let snap = SystemProxySnapshot {
+                proxy_enable: bak.proxy_enable.unwrap_or(0),
+                proxy_server: bak.proxy_server,
+                auto_config_url: bak.auto_config_url,
+            };
+            return pac_fallback(&snap);
+        }
+    }
+    pac_fallback(&read_system_proxy())
+}
+
+/// 生成本地 HTTP PAC URL（现代 Windows 10/11 + Chrome/Edge 已禁用 file:// PAC，必须走 http://127.0.0.1）
+pub fn http_pac_url(port: u16) -> String {
+    let ver = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1);
+    format!(
+        "http://127.0.0.1:{port}/{}?v={ver}",
+        gh_domains::PAC_FILENAME
+    )
+}
+
+/// 应用指向本地代理 HTTP 端点的 GitHub-only PAC。
 ///
-/// 返回 `(pac 路径, 是否保留了原系统代理作为非 GitHub 兜底)`。
-pub fn apply_pac(port: u16) -> Result<(PathBuf, bool), String> {
+/// 返回 `(PAC URL, 原系统代理兜底串)`。
+pub fn apply_pac(port: u16) -> Result<(String, Option<String>), String> {
     let snapshot = ensure_backup()?;
-    let fallback = pac_fallback(&snapshot);
-    if snapshot.auto_config_url.is_some() && fallback.is_none() {
+    let fallback = read_pac_fallback_from_backup_or_system().or_else(|| pac_fallback(&snapshot));
+    if snapshot.auto_config_url.is_some() && fallback.is_none() && !is_our_pac_active() {
         logger::warn("检测到原有 PAC 脚本：已备份，但无法链式调用；停用/退出时将完整还原。");
     }
-    let script = gh_domains::pac_script_with_fallback(port, fallback.as_deref());
-    let path = pac_path();
-    fileio::safe_write_bytes(&path, script.as_bytes(), true)
-        .map_err(|e| format!("写入 GitHub PAC 失败：{e}"))?;
-    let url = file_url(&path);
+    // 清理旧版本残留在磁盘的 file:// PAC 文件，彻底改走本地 HTTP PAC 服务
+    let _ = fileio::force_remove_file(&pac_path());
+    let url = http_pac_url(port);
 
     #[cfg(windows)]
     {
@@ -192,10 +219,10 @@ pub fn apply_pac(port: u16) -> Result<(PathBuf, bool), String> {
         refresh_wininet();
     }
     logger::info(format!(
-        "GitHub-only PAC 已应用：{url}（端口 {port}，非 GitHub 兜底：{}）",
+        "GitHub-only HTTP PAC 已应用：{url}（端口 {port}，非 GitHub 兜底：{}）",
         fallback.as_deref().unwrap_or("DIRECT")
     ));
-    Ok((path, fallback.is_some()))
+    Ok((url, fallback))
 }
 
 /// 精确还原应用前的系统代理设置。

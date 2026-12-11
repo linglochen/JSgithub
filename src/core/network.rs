@@ -38,12 +38,15 @@ pub const TLS_VERIFY_DOMAINS: &[&str] = &[
     "gist.github.com",
     "raw.githubusercontent.com",
     "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
     "avatars.githubusercontent.com",
     "user-images.githubusercontent.com",
     "media.githubusercontent.com",
     "private-user-images.githubusercontent.com",
     "camo.githubusercontent.com",
     "github.githubassets.com",
+    "uploads.github.com",
+    "alive.github.com",
 ];
 
 #[derive(Clone, Debug)]
@@ -754,6 +757,7 @@ const DOH_CORE_DOMAINS: &[&str] = &[
     "gist.github.com",
     "raw.githubusercontent.com",
     "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
     "avatars.githubusercontent.com",
     "user-images.githubusercontent.com",
     "media.githubusercontent.com",
@@ -761,15 +765,16 @@ const DOH_CORE_DOMAINS: &[&str] = &[
     "github.githubassets.com",
     "github.io",
     "assets-cdn.github.com",
+    "uploads.github.com",
+    "collector.github.com",
     "alive.github.com",
     "vscode.dev",
 ];
 
-/// 多源并发聚合拉取全网 Hosts 源（汇总不同维护团队的高质量边缘 IP，而非仅取单源）
+/// 全源并发聚合拉取全网 Hosts 源（所有源同时探测，汇总不同团队的高质量实时边缘 IP）
 pub fn fetch_multi_source_hosts(
     sources: &[String],
 ) -> Result<(usize, Vec<(String, String)>), String> {
-    // 优先并发拉取前 4 个独立维护源，若均失败再顺序试剩余 CDN 兜底源
     let primary: Vec<String> = sources
         .iter()
         .map(|s| s.trim().to_string())
@@ -779,13 +784,10 @@ pub fn fetch_multi_source_hosts(
         return Err("未配置在线 Hosts 源".to_string());
     }
 
-    let split_at = primary.len().min(4);
-    let (batch1, batch2) = primary.split_at(split_at);
-
     let fetch_one = |url: &str| -> Result<(String, Vec<(String, String)>), String> {
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(8))
+            .timeout_connect(Duration::from_secs(4))
+            .timeout_read(Duration::from_secs(6))
             .user_agent(&format!("JSgithub/{}", config::APP_VERSION))
             .build();
         let resp = agent.get(url).call().map_err(|e| format!("{url}（{e}）"))?;
@@ -806,7 +808,7 @@ pub fn fetch_multi_source_hosts(
     let mut errors = Vec::new();
 
     std::thread::scope(|s| {
-        let handles: Vec<_> = batch1
+        let handles: Vec<_> = primary
             .iter()
             .map(|u| {
                 let u = u.clone();
@@ -828,24 +830,6 @@ pub fn fetch_multi_source_hosts(
             }
         }
     });
-
-    // 若前 4 个源全部失败，回退尝试剩余 CDN 镜像源
-    if ok_sources == 0 {
-        for u in batch2 {
-            match fetch_one(u) {
-                Ok((_u, pairs)) => {
-                    ok_sources += 1;
-                    for p in pairs {
-                        if seen.insert(p.clone()) {
-                            merged.push(p);
-                        }
-                    }
-                    break;
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-    }
 
     if ok_sources == 0 {
         Err(format!("全部在线源拉取失败：{}", errors.join("；")))

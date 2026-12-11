@@ -6,27 +6,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const APP_VERSION: &str = "1.5.0.1";
+pub const APP_VERSION: &str = "1.6.0.0";
 pub const APP_TITLE: &str = "JSgithub · GitHub 加速器";
 
 pub const DEFAULT_REMOTE_SOURCES: &[&str] = &[
-    "https://raw.hellogithub.com/hosts",
-    "https://hosts.gitcdn.top/hosts.txt",
-    "https://gitlab.com/ineo6/hosts/-/raw/master/next-hosts",
     "https://cdn.jsdelivr.net/gh/maxiaof/github-hosts@master/hosts",
     "https://cdn.jsdelivr.net/gh/521xueweihan/GitHub520@main/hosts",
     "https://fastly.jsdelivr.net/gh/521xueweihan/GitHub520@main/hosts",
     "https://gcore.jsdelivr.net/gh/521xueweihan/GitHub520@main/hosts",
+    "https://testingcf.jsdelivr.net/gh/521xueweihan/GitHub520@main/hosts",
+    "https://gitlab.com/ineo6/hosts/-/raw/master/next-hosts",
+    "https://gh-proxy.org/https://raw.githubusercontent.com/521xueweihan/GitHub520/main/hosts",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/maxiaof/github-hosts/master/hosts",
+    "https://hosts.gitcdn.top/hosts.txt",
+    "https://raw.hellogithub.com/hosts",
 ];
 
 pub const DEFAULT_MIRRORS: &[&str] = &[
-    "https://gh-proxy.org/",
     "https://gh-proxy.com/",
-    "https://gh-proxy.net/",
+    "https://hk.gh-proxy.org/",
     "https://gh.dpik.top/",
-    "https://hk.gh-proxy.com/",
-    "https://gh.catmak.name/",
+    "https://gh-proxy.org/",
+    "https://v6.gh-proxy.org/",
+    "https://edgeone.gh-proxy.org/",
     "https://ghfile.geekertao.top/",
+    "https://gh.chjina.com/",
+    "https://cdn.gh-proxy.org/",
+    "https://hk.gh-proxy.com/",
 ];
 
 pub const DEFAULT_DOH_ENDPOINTS: &[&str] =
@@ -59,6 +65,10 @@ pub struct AppConfig {
     pub proxy_custom_url: String,
     /// 启动代理时自动写入 GitHub-only PAC（退出/停用时还原系统代理）
     pub proxy_apply_pac: bool,
+    /// 本地代理内置线路是否启用免证书 TLS ClientHello SNI 分片抗阻断
+    pub proxy_sni_fragment: bool,
+    /// 一键加速是否联动开启本地抗 SNI 代理（双引擎：Hosts + 本地代理 HTTP PAC）
+    pub enable_dual_engine: bool,
     /// 本地代理连接上游超时（毫秒）
     pub proxy_connect_timeout_ms: u32,
     /// 本地代理换 IP 重试次数
@@ -126,18 +136,20 @@ impl Default for AppConfig {
             proxy_upstream: "builtin".to_string(),
             proxy_custom_url: String::new(),
             proxy_apply_pac: true,
-            proxy_connect_timeout_ms: 8000,
-            proxy_retry_count: 2,
+            proxy_sni_fragment: true,
+            enable_dual_engine: true,
+            proxy_connect_timeout_ms: 3500,
+            proxy_retry_count: 3,
             proxy_log_limit: 500,
             api_connect_timeout_secs: 6,
             api_read_timeout_secs: 10,
             api_max_retries: 1,
             test_timeout_secs: 2.0,
             strict_tls_verify: true,
-            tls_failure_fallback: true,
-            tls_candidate_limit: 3,
-            selection_probe_https: false,
-            selection_https_max_candidates: 2,
+            tls_failure_fallback: false,
+            tls_candidate_limit: 6,
+            selection_probe_https: true,
+            selection_https_max_candidates: 4,
             selection_https_timeout: 4.0,
             keep_accel_on_exit: true,
             startup_enabled: false,
@@ -200,6 +212,8 @@ impl AppConfig {
         if !self.preferred_mirror.starts_with("https://")
             || self.preferred_mirror.contains("ghfast.top")
             || self.preferred_mirror.contains("ghproxy.net")
+            || self.preferred_mirror.contains("gh-proxy.net")
+            || self.preferred_mirror.contains("gh.catmak.name")
         {
             self.preferred_mirror = DEFAULT_MIRRORS[0].to_string();
         }

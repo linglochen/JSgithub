@@ -8,8 +8,8 @@
 //! - 所有网络操作在独立线程，主线程只消费 `ServiceEvent::ProxyLog`。
 
 use crate::core::service::ServiceEvent;
-use crate::core::{gh_domains, logger, proxy};
-use std::collections::HashMap;
+use crate::core::{gh_domains, hosts, logger, proxy};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(20);
+const FIRST_PACKET_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const BAD_IP_COOLDOWN: Duration = Duration::from_secs(120);
+const SNI_SPLIT_DELAY: Duration = Duration::from_millis(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpstreamMode {
@@ -59,6 +62,10 @@ pub struct RouteConfig {
     pub system_proxy: Option<String>,
     /// 本地监听端口（用于防止上游误指向自身）
     pub listen_port: u16,
+    /// 内置优选线路是否启用免证书 TLS ClientHello SNI 分片抗阻断
+    pub sni_fragment: bool,
+    /// 非 GitHub 流量的原系统代理兜底串（供 HTTP PAC 端点生成脚本）
+    pub pac_fallback: Option<String>,
 }
 
 impl Default for RouteConfig {
@@ -66,11 +73,13 @@ impl Default for RouteConfig {
         Self {
             mode: UpstreamMode::Builtin,
             custom_url: String::new(),
-            connect_timeout: Duration::from_millis(8_000),
-            retries: 2,
+            connect_timeout: Duration::from_millis(3_500),
+            retries: 3,
             ip_map: HashMap::new(),
             system_proxy: None,
             listen_port: 0,
+            sni_fragment: true,
+            pac_fallback: None,
         }
     }
 }
@@ -124,6 +133,8 @@ struct Shared {
     stop: AtomicBool,
     port: u16,
     names: Mutex<HashMap<u32, String>>,
+    /// 运行时坏 IP 熔断表：(小写域名, IP) -> 最近失败时间
+    bad_ips: Mutex<HashMap<(String, String), Instant>>,
 }
 
 pub struct ProxyHandle {
@@ -150,6 +161,7 @@ impl ProxyHandle {
             stop: AtomicBool::new(false),
             port: actual_port,
             names: Mutex::new(HashMap::new()),
+            bad_ips: Mutex::new(HashMap::new()),
         });
         let accept_shared = shared.clone();
         let accept = thread::Builder::new()
@@ -170,9 +182,18 @@ impl ProxyHandle {
         self.shared.port
     }
 
-    pub fn update_route(&self, route: RouteConfig) {
+    pub fn update_route(&self, mut route: RouteConfig) {
+        route.listen_port = self.shared.port;
         if let Ok(mut cfg) = self.shared.cfg.write() {
+            // 保留已注入的 pac_fallback，除非调用方明确提供新值
+            if route.pac_fallback.is_none() && cfg.pac_fallback.is_some() {
+                route.pac_fallback = cfg.pac_fallback.clone();
+            }
             *cfg = route;
+        }
+        // 路由刷新时清空历史熔断，让新优选的 IP 立刻生效
+        if let Ok(mut bad) = self.shared.bad_ips.lock() {
+            bad.clear();
         }
     }
 
@@ -207,8 +228,13 @@ fn points_to_self(raw: &str, port: u16) -> bool {
 fn route_label(cfg: &RouteConfig) -> String {
     match cfg.mode {
         UpstreamMode::Builtin => format!(
-            "内置优选 IP · {} 个域名映射 · 超时 {}ms",
+            "内置优选 IP · {} 个域名映射 · {} · 超时 {}ms",
             cfg.ip_map.len(),
+            if cfg.sni_fragment {
+                "SNI分片开"
+            } else {
+                "直连透传"
+            },
             cfg.connect_timeout.as_millis()
         ),
         UpstreamMode::System => format!(
@@ -217,6 +243,105 @@ fn route_label(cfg: &RouteConfig) -> String {
         ),
         UpstreamMode::Custom => format!("自定义上游 {}", cfg.custom_url),
     }
+}
+
+fn mark_ip_bad(shared: &Shared, host: &str, ip: &str) {
+    if let Ok(mut bad) = shared.bad_ips.lock() {
+        let now = Instant::now();
+        bad.retain(|_, at| now.duration_since(*at) < BAD_IP_COOLDOWN);
+        bad.insert((host.to_ascii_lowercase(), ip.to_string()), now);
+    }
+}
+
+fn order_candidates_by_health(shared: &Shared, host: &str, candidates: Vec<String>) -> Vec<String> {
+    let Ok(bad) = shared.bad_ips.lock() else {
+        return candidates;
+    };
+    let key_host = host.to_ascii_lowercase();
+    let now = Instant::now();
+    let mut healthy = Vec::with_capacity(candidates.len());
+    let mut cooling: Vec<(Instant, String)> = Vec::new();
+    for ip in candidates {
+        if let Some(&failed_at) = bad.get(&(key_host.clone(), ip.clone())) {
+            if now.duration_since(failed_at) < BAD_IP_COOLDOWN {
+                cooling.push((failed_at, ip));
+                continue;
+            }
+        }
+        healthy.push(ip);
+    }
+    // 冷却中的节点按最早失败的排前，作为全部健康节点耗尽时的兜底
+    cooling.sort_by_key(|(at, _)| *at);
+    healthy.extend(cooling.into_iter().map(|(_, ip)| ip));
+    healthy
+}
+
+fn is_pac_request_target(target: &str) -> bool {
+    let path = if let Some(rest) = target.strip_prefix("http://") {
+        rest.find('/').map(|i| &rest[i..]).unwrap_or("/")
+    } else {
+        target
+    };
+    let clean = path.split('?').next().unwrap_or(path);
+    clean.eq_ignore_ascii_case(&format!("/{}", gh_domains::PAC_FILENAME))
+        || clean.eq_ignore_ascii_case("/proxy.pac")
+}
+
+fn serve_pac_response(client: &mut TcpStream, method: &str, shared: &Shared) {
+    let fallback = shared.cfg.read().ok().and_then(|c| c.pac_fallback.clone());
+    let body = gh_domains::pac_script_with_fallback(shared.port, fallback.as_deref());
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig; charset=utf-8\r\nCache-Control: no-store, no-cache, must-revalidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = write_all(client, head.as_bytes());
+    if method != "HEAD" {
+        let _ = write_all(client, body.as_bytes());
+    }
+}
+
+/// 在 TLS ClientHello 字节流中寻找最佳 TCP 切分点：优先把明文 SNI 域名拦腰截断，规避 DPI 关键字匹配。
+pub(crate) fn find_sni_split_offset(packet: &[u8], host: &str) -> Option<usize> {
+    // TLS Record Header: 0x16 (Handshake), version (2B), length (2B), HandshakeType 0x01 (ClientHello)
+    if packet.len() < 32 || packet[0] != 0x16 || packet.get(5) != Some(&0x01) {
+        return None;
+    }
+    let needle = host.trim().to_ascii_lowercase();
+    let needle_bytes = needle.as_bytes();
+    if !needle_bytes.is_empty() && packet.len() > 5 + needle_bytes.len() {
+        for pos in 5..=(packet.len() - needle_bytes.len()) {
+            if packet[pos..pos + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes) {
+                let cut = pos + (needle_bytes.len() / 2).max(1);
+                if cut > 5 && cut < packet.len() {
+                    return Some(cut);
+                }
+            }
+        }
+    }
+    let fallback_cut = 24.min(packet.len() / 2);
+    (fallback_cut > 5 && fallback_cut < packet.len()).then_some(fallback_cut)
+}
+
+fn write_first_packet(
+    stream: &mut TcpStream,
+    packet: &[u8],
+    host: &str,
+    sni_fragment: bool,
+) -> io::Result<bool> {
+    if sni_fragment {
+        if let Some(cut) = find_sni_split_offset(packet, host) {
+            let _ = stream.set_nodelay(true);
+            stream.write_all(&packet[..cut])?;
+            stream.flush()?;
+            thread::sleep(SNI_SPLIT_DELAY);
+            stream.write_all(&packet[cut..])?;
+            stream.flush()?;
+            return Ok(true);
+        }
+    }
+    stream.write_all(packet)?;
+    stream.flush()?;
+    Ok(false)
 }
 
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
@@ -274,6 +399,12 @@ fn handle_client(mut client: TcpStream, shared: Arc<Shared>) {
         return;
     }
 
+    // 内置 HTTP PAC 端点：为 Windows WinINET / Chrome / Edge 提供标准 HTTP PAC，彻底规避 file:// 限制
+    if (method == "GET" || method == "HEAD") && is_pac_request_target(target) {
+        serve_pac_response(&mut client, &method, &shared);
+        return;
+    }
+
     if method == "CONNECT" {
         let Some(host) = gh_domains::host_of_authority(target) else {
             let _ = write_error_response(&mut client, 400, "Bad Request", "无效的 CONNECT 目标");
@@ -316,99 +447,109 @@ fn handle_client(mut client: TcpStream, shared: Arc<Shared>) {
             "+0ms 命中 GitHub 分流：{host}:{port}（{}）",
             cfg.mode.label()
         )];
-        match connect_target(&host, port, &cfg, &mut details, true) {
-            Ok(link) => {
-                let latency_ms = link.latency_ms;
-                details.push(format!(
-                    "+{}ms 隧道建立：HTTP 200（{}）",
-                    started.elapsed().as_millis(),
-                    link.route
-                ));
-                if write_all(
-                    &mut client,
-                    b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: JSgithub/1.3\r\n\r\n",
-                )
-                .is_err()
-                {
-                    return;
-                }
-                let _ = client.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
-                let _ = client.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
-                let (up, down, relay_err) = relay(client, link.stream);
-                let duration_ms = started.elapsed().as_millis() as u64;
-                if let Some(ref err) = relay_err {
-                    details.push(format!("+{duration_ms}ms 传输结束：{err}"));
-                }
-                details.push(format!(
-                    "+{duration_ms}ms 传输完成：↑{} ↓{}，均速 {}",
-                    format_bytes(up),
-                    format_bytes(down),
-                    format_speed(down, duration_ms)
-                ));
-                emit_log(
-                    &shared,
-                    LogDraft {
-                        app,
-                        pid,
-                        method,
-                        host: host.clone(),
-                        url: format!("https://{host}/"),
-                        route: link.route,
-                        status: "200 隧道".to_string(),
-                        status_kind: 1,
-                        latency_ms,
-                        duration_ms,
-                        up_bytes: up,
-                        down_bytes: down,
-                        result: if relay_err.is_some() {
-                            "隧道中断".to_string()
-                        } else {
-                            "隧道完成".to_string()
+
+        // 判断本次是否走内置直连线路（支持免证书 TLS SNI 分片 + 首包失败透明瞬切重试）
+        let upstream_proxy_url = resolve_external_upstream(&cfg, &mut details);
+        if let Some(upstream_url) = upstream_proxy_url {
+            match connect_via_upstream(&host, port, &upstream_url, &cfg, &mut details, true) {
+                Ok(link) => {
+                    let latency_ms = link.latency_ms;
+                    details.push(format!(
+                        "+{}ms 隧道建立：HTTP 200（{}）",
+                        started.elapsed().as_millis(),
+                        link.route
+                    ));
+                    if write_all(
+                        &mut client,
+                        b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: JSgithub/1.6\r\n\r\n",
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                    let _ = client.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+                    let _ = client.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
+                    let (up, down, relay_err) = relay(client, link.stream);
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    if let Some(ref err) = relay_err {
+                        details.push(format!("+{duration_ms}ms 传输结束：{err}"));
+                    }
+                    details.push(format!(
+                        "+{duration_ms}ms 传输完成：↑{} ↓{}，均速 {}",
+                        format_bytes(up),
+                        format_bytes(down),
+                        format_speed(down, duration_ms)
+                    ));
+                    emit_log(
+                        &shared,
+                        LogDraft {
+                            app,
+                            pid,
+                            method,
+                            host: host.clone(),
+                            url: format!("https://{host}/"),
+                            route: link.route,
+                            status: "200 隧道".to_string(),
+                            status_kind: 1,
+                            latency_ms,
+                            duration_ms,
+                            up_bytes: up,
+                            down_bytes: down,
+                            result: if relay_err.is_some() {
+                                "隧道中断".to_string()
+                            } else {
+                                "隧道完成".to_string()
+                            },
+                            api_kind: 0,
+                            detail: details,
                         },
-                        api_kind: 0,
-                        detail: details,
-                    },
-                );
+                    );
+                }
+                Err(e) => {
+                    let timeout = is_timeout(&e);
+                    let code = if timeout { 504 } else { 502 };
+                    let _ = write_error_response(
+                        &mut client,
+                        code,
+                        if timeout {
+                            "Gateway Timeout"
+                        } else {
+                            "Bad Gateway"
+                        },
+                        &e,
+                    );
+                    details.push(format!(
+                        "+{}ms 建连失败：{e}",
+                        started.elapsed().as_millis()
+                    ));
+                    emit_log(
+                        &shared,
+                        LogDraft {
+                            app,
+                            pid,
+                            method,
+                            host,
+                            url,
+                            route: cfg.mode.label().to_string(),
+                            status: code.to_string(),
+                            status_kind: if timeout { 4 } else { 3 },
+                            latency_ms: started.elapsed().as_millis() as u32,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            up_bytes: 0,
+                            down_bytes: 0,
+                            result: e,
+                            api_kind: 0,
+                            detail: details,
+                        },
+                    );
+                }
             }
-            Err(e) => {
-                let timeout = is_timeout(&e);
-                let code = if timeout { 504 } else { 502 };
-                let _ = write_error_response(
-                    &mut client,
-                    code,
-                    if timeout {
-                        "Gateway Timeout"
-                    } else {
-                        "Bad Gateway"
-                    },
-                    &e,
-                );
-                details.push(format!(
-                    "+{}ms 建连失败：{e}",
-                    started.elapsed().as_millis()
-                ));
-                emit_log(
-                    &shared,
-                    LogDraft {
-                        app,
-                        pid,
-                        method,
-                        host,
-                        url,
-                        route: cfg.mode.label().to_string(),
-                        status: code.to_string(),
-                        status_kind: if timeout { 4 } else { 3 },
-                        latency_ms: started.elapsed().as_millis() as u32,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        up_bytes: 0,
-                        down_bytes: 0,
-                        result: e,
-                        api_kind: 0,
-                        detail: details,
-                    },
-                );
-            }
+            return;
         }
+
+        handle_builtin_connect(
+            client, &shared, &cfg, app, pid, method, host, port, url, started, details,
+        );
         return;
     }
 
@@ -456,7 +597,7 @@ fn handle_client(mut client: TcpStream, shared: Arc<Shared>) {
         "+0ms 命中 GitHub 明文 HTTP：{host}:{port}（{}）",
         cfg.mode.label()
     )];
-    let link = match connect_target(&host, port, &cfg, &mut details, false) {
+    let link = match connect_target(&host, port, &cfg, &shared, &mut details, false) {
         Ok(v) => v,
         Err(e) => {
             let timeout = is_timeout(&e);
@@ -635,15 +776,9 @@ fn handle_client(mut client: TcpStream, shared: Arc<Shared>) {
     );
 }
 
-fn connect_target(
-    host: &str,
-    port: u16,
-    cfg: &RouteConfig,
-    details: &mut Vec<String>,
-    tunnel: bool,
-) -> Result<OpenLink, String> {
+fn resolve_external_upstream(cfg: &RouteConfig, details: &mut Vec<String>) -> Option<String> {
     match cfg.mode {
-        UpstreamMode::Builtin => connect_builtin(host, port, cfg, details),
+        UpstreamMode::Builtin => None,
         UpstreamMode::System => {
             let upstream = cfg
                 .system_proxy
@@ -652,73 +787,354 @@ fn connect_target(
             match upstream {
                 Some(url) if points_to_self(&url, cfg.listen_port) => {
                     details.push("系统上游指向本地代理自身，已自动回退内置优选 IP".to_string());
-                    connect_builtin(host, port, cfg, details)
+                    None
                 }
-                Some(url) => connect_via_upstream(host, port, &url, cfg, details, tunnel),
+                Some(url) => Some(url),
                 None => {
                     details.push("未检测到系统 HTTP/SOCKS 代理，自动回退内置优选 IP".to_string());
-                    connect_builtin(host, port, cfg, details)
+                    None
                 }
             }
         }
         UpstreamMode::Custom => {
             if cfg.custom_url.trim().is_empty() {
                 details.push("自定义上游为空，自动回退内置优选 IP".to_string());
-                connect_builtin(host, port, cfg, details)
+                None
             } else if points_to_self(&cfg.custom_url, cfg.listen_port) {
                 details.push("自定义上游指向本地代理自身，已自动回退内置优选 IP".to_string());
-                connect_builtin(host, port, cfg, details)
+                None
             } else {
-                connect_via_upstream(host, port, &cfg.custom_url, cfg, details, tunnel)
+                Some(cfg.custom_url.clone())
             }
         }
     }
+}
+
+fn collect_builtin_candidates(
+    host: &str,
+    port: u16,
+    cfg: &RouteConfig,
+    shared: &Shared,
+    details: &mut Vec<String>,
+) -> Vec<String> {
+    let key = host.to_ascii_lowercase();
+    let mut raw: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_list = |list: &[String]| {
+        for ip in list {
+            if ip.parse::<IpAddr>().is_ok() && seen.insert(ip.clone()) {
+                raw.push(ip.clone());
+            }
+        }
+    };
+
+    if let Some(list) = cfg.ip_map.get(&key) {
+        push_list(list);
+    }
+    if key.ends_with(".github.com") {
+        if let Some(list) = cfg.ip_map.get("github.com") {
+            push_list(list);
+        }
+    } else if key.ends_with(".githubusercontent.com") {
+        if let Some(list) = cfg.ip_map.get("raw.githubusercontent.com") {
+            push_list(list);
+        }
+    } else if key.ends_with(".githubassets.com") {
+        if let Some(list) = cfg.ip_map.get("github.githubassets.com") {
+            push_list(list);
+        }
+    }
+    // 补入内置官方高可用兜底 IP（即使候选表为空或部分子域未收录也能立刻连上）
+    let builtin = hosts::builtin_ips_for_domain(&key);
+    push_list(&builtin);
+
+    if raw.is_empty() {
+        details.push(format!("{host} 无缓存优选 IP，使用系统 DNS 解析"));
+        if let Ok(addrs) = (host, port).to_socket_addrs() {
+            for addr in addrs.take(4) {
+                let s = addr.ip().to_string();
+                if seen.insert(s.clone()) {
+                    raw.push(s);
+                }
+            }
+        }
+    }
+    order_candidates_by_health(shared, &key, raw)
+}
+
+/// 内置优选线路 CONNECT 隧道：
+/// 1) 缓存客户端首包（TLS ClientHello）；
+/// 2) 启用 SNI 分片时在明文 SNI 中段切分发送，免证书绕过 DPI 关键字阻断；
+/// 3) 等待上游返回首个 ServerHello 字节，若遇 RST/EOF/超时自动熔断该 IP 并用同一 ClientHello 瞬切下一节点！
+#[allow(clippy::too_many_arguments)]
+fn handle_builtin_connect(
+    mut client: TcpStream,
+    shared: &Shared,
+    cfg: &RouteConfig,
+    app: String,
+    pid: u32,
+    method: String,
+    host: String,
+    port: u16,
+    url: String,
+    started: Instant,
+    mut details: Vec<String>,
+) {
+    let candidates = collect_builtin_candidates(&host, port, cfg, shared, &mut details);
+    if candidates.is_empty() {
+        let err = format!("{host} 没有可用的优选 IP 或 DNS 解析结果");
+        let _ = write_error_response(&mut client, 502, "Bad Gateway", &err);
+        details.push(format!("+{}ms {err}", started.elapsed().as_millis()));
+        emit_log(
+            shared,
+            LogDraft {
+                app,
+                pid,
+                method,
+                host,
+                url,
+                route: cfg.mode.label().to_string(),
+                status: "502".to_string(),
+                status_kind: 3,
+                latency_ms: started.elapsed().as_millis() as u32,
+                duration_ms: started.elapsed().as_millis() as u64,
+                up_bytes: 0,
+                down_bytes: 0,
+                result: err,
+                api_kind: 0,
+                detail: details,
+            },
+        );
+        return;
+    }
+
+    if write_all(
+        &mut client,
+        b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: JSgithub/1.6\r\n\r\n",
+    )
+    .is_err()
+    {
+        return;
+    }
+
+    // 读入客户端首包（覆盖 Chrome 后量子 ML-KEM 大 ClientHello，最多 16KB）
+    let _ = client.set_read_timeout(Some(FIRST_PACKET_TIMEOUT));
+    let mut first_buf = vec![0u8; 16 * 1024];
+    let first_len = match client.read(&mut first_buf) {
+        Ok(0) => return,
+        Ok(n) => n,
+        Err(e) => {
+            details.push(format!(
+                "+{}ms 读取客户端首包失败：{e}",
+                started.elapsed().as_millis()
+            ));
+            emit_log(
+                shared,
+                LogDraft {
+                    app,
+                    pid,
+                    method,
+                    host,
+                    url,
+                    route: cfg.mode.label().to_string(),
+                    status: "499".to_string(),
+                    status_kind: 2,
+                    latency_ms: started.elapsed().as_millis() as u32,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    up_bytes: 0,
+                    down_bytes: 0,
+                    result: "客户端提前关闭连接".to_string(),
+                    api_kind: 0,
+                    detail: details,
+                },
+            );
+            return;
+        }
+    };
+    let first_pkt = &first_buf[..first_len];
+
+    let attempts = ((cfg.retries + 1) as usize)
+        .clamp(1, 6)
+        .min(candidates.len());
+    let handshake_timeout = cfg
+        .connect_timeout
+        .clamp(Duration::from_millis(2_500), Duration::from_secs(6));
+    let mut resp_buf = [0u8; 4096];
+    let mut last_err = "未知错误".to_string();
+    let mut connected: Option<(TcpStream, String, u32, usize)> = None;
+
+    for (idx, ip) in candidates.iter().take(attempts).enumerate() {
+        let Ok(addr_ip) = ip.parse::<IpAddr>() else {
+            continue;
+        };
+        let addr = SocketAddr::new(addr_ip, port);
+        let t0 = Instant::now();
+        let mut upstream = match TcpStream::connect_timeout(&addr, cfg.connect_timeout) {
+            Ok(s) => s,
+            Err(e) => {
+                mark_ip_bad(shared, &host, ip);
+                last_err = format!("{ip}:{port} 建连失败：{e}");
+                details.push(format!(
+                    "第 {}/{attempts} 次 {ip}:{port} TCP 失败：{e}（已熔断 120s）",
+                    idx + 1
+                ));
+                continue;
+            }
+        };
+        let _ = upstream.set_nodelay(true);
+        let _ = upstream.set_read_timeout(Some(handshake_timeout));
+        let _ = upstream.set_write_timeout(Some(handshake_timeout));
+
+        let fragmented = match write_first_packet(&mut upstream, first_pkt, &host, cfg.sni_fragment)
+        {
+            Ok(flag) => flag,
+            Err(e) => {
+                mark_ip_bad(shared, &host, ip);
+                last_err = format!("{ip}:{port} 发送握手失败：{e}");
+                details.push(format!(
+                    "第 {}/{attempts} 次 {ip}:{port} 发送首包失败：{e}（已熔断 120s）",
+                    idx + 1
+                ));
+                continue;
+            }
+        };
+
+        match upstream.read(&mut resp_buf) {
+            Ok(0) => {
+                mark_ip_bad(shared, &host, ip);
+                last_err = format!("{ip}:{port} 握手被重置（EOF）");
+                details.push(format!(
+                    "第 {}/{attempts} 次 {ip}:{port} 疑似 SNI 阻断/对端断开，无感切换下一节点",
+                    idx + 1
+                ));
+            }
+            Ok(n) => {
+                let ms = t0.elapsed().as_millis().max(1).min(u32::MAX as u128) as u32;
+                let tag = if fragmented { "SNI分片" } else { "直连" };
+                details.push(format!(
+                    "第 {}/{attempts} 次 {ip}:{port} 握手成功（{tag}，{ms}ms，首包 {n}B）",
+                    idx + 1
+                ));
+                let route = format!("内置{tag} {ip}:{port}");
+                connected = Some((upstream, route, ms, n));
+                break;
+            }
+            Err(e) => {
+                mark_ip_bad(shared, &host, ip);
+                last_err = format!("{ip}:{port} 握手响应失败：{e}");
+                details.push(format!(
+                    "第 {}/{attempts} 次 {ip}:{port} 等待 ServerHello 失败：{e}（已熔断 120s）",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    let Some((upstream, route, latency_ms, first_resp_len)) = connected else {
+        let timeout = is_timeout(&last_err);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        details.push(format!(
+            "+{duration_ms}ms 全部 {attempts} 个候选节点握手失败：{last_err}"
+        ));
+        emit_log(
+            shared,
+            LogDraft {
+                app,
+                pid,
+                method,
+                host,
+                url,
+                route: cfg.mode.label().to_string(),
+                status: if timeout { "504" } else { "502" }.to_string(),
+                status_kind: if timeout { 4 } else { 3 },
+                latency_ms: duration_ms.min(u32::MAX as u64) as u32,
+                duration_ms,
+                up_bytes: first_len as u64,
+                down_bytes: 0,
+                result: format!("握手失败：{last_err}"),
+                api_kind: 0,
+                detail: details,
+            },
+        );
+        return;
+    };
+
+    if write_all(&mut client, &resp_buf[..first_resp_len]).is_err() {
+        return;
+    }
+    let _ = client.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let _ = client.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let _ = upstream.set_read_timeout(Some(RELAY_IDLE_TIMEOUT));
+    let _ = upstream.set_write_timeout(Some(RELAY_IDLE_TIMEOUT));
+
+    let (relay_up, relay_down, relay_err) = relay(client, upstream);
+    let up = first_len as u64 + relay_up;
+    let down = first_resp_len as u64 + relay_down;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    if let Some(ref err) = relay_err {
+        details.push(format!("+{duration_ms}ms 传输结束：{err}"));
+    }
+    details.push(format!(
+        "+{duration_ms}ms 传输完成：↑{} ↓{}，均速 {}",
+        format_bytes(up),
+        format_bytes(down),
+        format_speed(down, duration_ms)
+    ));
+    emit_log(
+        shared,
+        LogDraft {
+            app,
+            pid,
+            method,
+            host: host.clone(),
+            url: format!("https://{host}/"),
+            route,
+            status: "200 隧道".to_string(),
+            status_kind: 1,
+            latency_ms,
+            duration_ms,
+            up_bytes: up,
+            down_bytes: down,
+            result: if relay_err.is_some() {
+                "隧道中断".to_string()
+            } else {
+                "隧道完成".to_string()
+            },
+            api_kind: 0,
+            detail: details,
+        },
+    );
+}
+
+fn connect_target(
+    host: &str,
+    port: u16,
+    cfg: &RouteConfig,
+    shared: &Shared,
+    details: &mut Vec<String>,
+    tunnel: bool,
+) -> Result<OpenLink, String> {
+    if let Some(url) = resolve_external_upstream(cfg, details) {
+        return connect_via_upstream(host, port, &url, cfg, details, tunnel);
+    }
+    connect_builtin(host, port, cfg, shared, details)
 }
 
 fn connect_builtin(
     host: &str,
     port: u16,
     cfg: &RouteConfig,
+    shared: &Shared,
     details: &mut Vec<String>,
 ) -> Result<OpenLink, String> {
-    let key = host.to_ascii_lowercase();
-    let mut candidates: Vec<String> = cfg
-        .ip_map
-        .get(&key)
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|ip| ip.parse::<IpAddr>().is_ok())
-        .collect();
-    if candidates.is_empty() && key.ends_with(".github.com") {
-        // 子域没有单独优选结果时，复用 github.com 的可用 IP（证书按 SNI 校验，不受影响）。
-        candidates = cfg
-            .ip_map
-            .get("github.com")
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|ip| ip.parse::<IpAddr>().is_ok())
-            .collect();
-        if !candidates.is_empty() {
-            details.push(format!("{host} 复用 github.com 的优选 IP"));
-        }
-    }
-    if candidates.is_empty() {
-        details.push(format!("{host} 无缓存优选 IP，使用系统 DNS 解析"));
-        if let Ok(addrs) = (host, port).to_socket_addrs() {
-            for addr in addrs.take(4) {
-                candidates.push(addr.ip().to_string());
-            }
-        }
-    }
+    let candidates = collect_builtin_candidates(host, port, cfg, shared, details);
     if candidates.is_empty() {
         return Err(format!("{host} 没有可用的解析结果"));
     }
 
-    let attempts = (cfg.retries + 1).max(1) as usize;
+    let attempts = ((cfg.retries + 1) as usize).clamp(1, 6);
     let mut last_err = "未知错误".to_string();
-    for (idx, ip) in candidates.iter().take(attempts.max(1)).enumerate() {
+    for (idx, ip) in candidates.iter().take(attempts).enumerate() {
         let Ok(addr_ip) = ip.parse::<IpAddr>() else {
             continue;
         };
@@ -741,6 +1157,7 @@ fn connect_builtin(
                 });
             }
             Err(e) => {
+                mark_ip_bad(shared, host, ip);
                 last_err = format!("{ip}:{port}：{e}");
                 details.push(format!(
                     "第 {}/{} 次 内置线路 {ip} 失败：{e}",
@@ -1576,5 +1993,115 @@ mod tests {
         assert_eq!(base64_encode("user:pass"), "dXNlcjpwYXNz");
         assert_eq!(base64_encode("a"), "YQ==");
         assert_eq!(base64_encode("ab"), "YWI=");
+    }
+
+    #[test]
+    fn sni_split_offset_cuts_inside_hostname() {
+        // 构造精简 TLS ClientHello：0x16 0x03 0x01 <len> 0x01 <padding...> github.com <tail>
+        let mut pkt = vec![0x16, 0x03, 0x01, 0x00, 0x30, 0x01];
+        pkt.extend_from_slice(&[0u8; 34]);
+        let sni_start = pkt.len();
+        pkt.extend_from_slice(b"github.com");
+        pkt.extend_from_slice(&[0u8; 16]);
+        let cut = find_sni_split_offset(&pkt, "github.com").expect("应命中 SNI 切分点");
+        assert!(cut > sni_start && cut < sni_start + b"github.com".len());
+        // 非 TLS 包不切分
+        assert!(find_sni_split_offset(b"GET / HTTP/1.1\r\n\r\n", "github.com").is_none());
+    }
+
+    #[test]
+    fn pac_http_endpoint_serves_autoconfig_script() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let route = RouteConfig {
+            pac_fallback: Some("PROXY 127.0.0.1:7890".to_string()),
+            ..Default::default()
+        };
+        let mut handle = ProxyHandle::start(0, tx, route).expect("启动临时代理失败");
+        let port = handle.port();
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", port)).expect("连接本地 HTTP PAC 端点失败");
+        let req = format!(
+            "GET /{}?v=99 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n",
+            gh_domains::PAC_FILENAME
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        handle.stop();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(resp.contains("application/x-ns-proxy-autoconfig"));
+        assert!(resp.contains("FindProxyForURL"));
+        assert!(resp.contains(&format!("PROXY 127.0.0.1:{port}; DIRECT")));
+        assert!(resp.contains("return \"PROXY 127.0.0.1:7890\";"));
+    }
+
+    #[test]
+    fn builtin_connect_fails_over_from_dead_node_to_live_server() {
+        // 1) 启动一个模拟健康上游（收到切分的伪 ClientHello 后回发伪 ServerHello）
+        let mock_up = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = mock_up.local_addr().unwrap().port();
+        let up_thread = thread::spawn(move || {
+            let (mut s, _) = mock_up.accept().unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut got = Vec::new();
+            let mut buf = [0u8; 256];
+            while got.len() < 60 {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                }
+            }
+            if got.starts_with(&[0x16, 0x03, 0x01]) {
+                let _ = s.write_all(b"\x16\x03\x03\x00\x04OKAY");
+                let _ = s.flush();
+            }
+        });
+
+        // 2) 配置一个必定拒连/超时的坏地址（198.51.100.1 测试保留段，或回环不可达），随后是 127.0.0.1
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut ip_map = HashMap::new();
+        // 使用一个已绑定后立即关闭的端口，或用无效不可达地址触发连接失败；
+        // 这里用 0.0.0.0 会失败，随后自动瞬切到 127.0.0.1:mock_port
+        ip_map.insert(
+            "github.com".to_string(),
+            vec!["127.0.0.254".to_string(), "127.0.0.1".to_string()],
+        );
+        let route = RouteConfig {
+            mode: UpstreamMode::Builtin,
+            connect_timeout: Duration::from_millis(800),
+            retries: 3,
+            ip_map,
+            sni_fragment: true,
+            ..Default::default()
+        };
+        let mut handle = ProxyHandle::start(0, tx, route).unwrap();
+        let proxy_port = handle.port();
+
+        // 3) 客户端经本地代理 CONNECT github.com:<mock_port> 并发送伪 TLS ClientHello
+        let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+        let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "CONNECT github.com:{mock_port} HTTP/1.1\r\nHost: github.com:{mock_port}\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).unwrap();
+        let mut head = [0u8; 256];
+        let hn = client.read(&mut head).unwrap();
+        let head_str = String::from_utf8_lossy(&head[..hn]);
+        assert!(head_str.contains("200 Connection Established"));
+
+        let mut hello = vec![0x16, 0x03, 0x01, 0x00, 0x37, 0x01];
+        hello.extend_from_slice(&[0xAA; 34]);
+        hello.extend_from_slice(b"github.com");
+        hello.extend_from_slice(&[0xBB; 10]);
+        client.write_all(&hello).unwrap();
+        client.flush().unwrap();
+
+        let mut reply = [0u8; 32];
+        let rn = client.read(&mut reply).unwrap();
+        assert_eq!(&reply[..rn], b"\x16\x03\x03\x00\x04OKAY");
+
+        drop(client);
+        let _ = up_thread.join();
+        handle.stop();
     }
 }

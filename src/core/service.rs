@@ -74,6 +74,10 @@ pub enum ServiceEvent {
     },
     /// 本地 GitHub 加速代理的连接日志（应用名/URL/延迟/网速/结果/详情）
     ProxyLog(local_proxy::ProxyLogEntry),
+    /// 通知主线程启动/刷新本地抗 SNI 加速代理（双引擎一键加速或免提权模式）
+    EnsureLocalProxy {
+        reason: String,
+    },
 }
 
 fn send_progress(tx: &Sender<ServiceEvent>, text: impl Into<String>, done: usize, total: usize) {
@@ -402,7 +406,7 @@ pub fn run_enable_accel(
                     }
                 } else {
                     logger::warn(format!(
-                        "TLS 证书校验未通过，跳过写入：{dom}（{}）",
+                        "TLS/HTTPS 校验未通过，不写入可能失效的 hosts 映射（将由本地抗 SNI 代理接管）：{dom}（{}）",
                         reasons.join("、")
                     ));
                 }
@@ -455,10 +459,19 @@ pub fn run_enable_accel(
             }
             logger::info(&msg);
             emit_engine_snapshot(tx, cfg, false);
+            if cfg.enable_dual_engine {
+                let _ = tx.send(ServiceEvent::EnsureLocalProxy {
+                    reason: "双引擎一键加速".to_string(),
+                });
+            }
             let _ = tx.send(ServiceEvent::OpFinished {
                 ok: true,
                 degraded: false,
-                message: msg,
+                message: if cfg.enable_dual_engine {
+                    format!("{msg}；已联动本地抗 SNI 代理")
+                } else {
+                    msg
+                },
                 toast: !silent,
             });
         }
@@ -482,18 +495,29 @@ pub fn run_enable_accel(
     }
 }
 
-/// 降级路径：当无管理员权限、直连全阻断或 hosts 被杀软锁死时，自动启用免 hosts 的 Git 镜像加速 + 下载节点测速
+/// 降级/免提权路径：当无管理员权限、直连全阻断或 hosts 被杀软锁死时，
+/// 自动启动免提权「本地抗 SNI 代理（HTTP PAC）+ Git 镜像加速 + 下载节点测速」，确保网页与 Git 均可直达！
 pub fn try_degraded_git_mirror(
     tx: &Sender<ServiceEvent>,
     cfg: &config::AppConfig,
     trigger_reason: &str,
 ) {
     logger::warn(format!(
-        "Hosts 路径受限（{trigger_reason}），自动降级启用免 Hosts Git 镜像加速…"
+        "进入免提权/降级加速路径（{trigger_reason}），启动本地抗 SNI 代理与 Git 镜像…"
     ));
-    send_progress(tx, "Hosts 受限，正在自动降级启用 Git 镜像加速…", 0, 0);
+    send_progress(tx, "正在启用本地抗 SNI 代理（免提权）与测速镜像…", 0, 0);
 
-    // 同步测速下载镜像节点
+    // 1. 优先启动/刷新本地抗 SNI 代理 + HTTP PAC（免管理员权限即可直接加速浏览器访问 GitHub 网页！）
+    let _ = tx.send(ServiceEvent::EnsureLocalProxy {
+        reason: "免提权抗 SNI 网页加速".to_string(),
+    });
+
+    // 2. 尝试刷新一次在线多源 IP 池，供本地代理立即使用最新优选节点
+    if cfg.auto_update_on_enable {
+        let _ = run_update_online(tx, cfg, true);
+    }
+
+    // 3. 同步测速下载镜像节点
     let mirrors = cfg.all_mirrors();
     let dl_res = download::probe_mirrors(&mirrors);
     let fastest_dl = dl_res.iter().find(|m| m.ok).map(|m| m.prefix.clone());
@@ -502,10 +526,10 @@ pub fn try_degraded_git_mirror(
     match git_accel::enable(cfg) {
         Ok(git_msg) => {
             let dl_hint = fastest_dl
-                .map(|m| format!("；下载最快节点：{m}"))
+                .map(|m| format!("；下载最快：{m}"))
                 .unwrap_or_default();
             let msg = format!(
-                "已自动降级加速：{git_msg}{dl_hint}（原 hosts 受限原因已记入日志且零临时文件残留）"
+                "免提权双通道已开启：本地抗 SNI 代理（HTTP PAC）已就绪；{git_msg}{dl_hint}"
             );
             logger::info(&msg);
             emit_engine_snapshot(tx, cfg, true);
@@ -517,12 +541,16 @@ pub fn try_degraded_git_mirror(
             });
         }
         Err(git_err) => {
-            let msg = format!(
-                "Hosts 受限（{trigger_reason}），且降级启用 Git 镜像也失败（{git_err}）；已清理全部临时文件"
-            );
-            logger::error(&msg);
-            emit_engine_snapshot(tx, cfg, false);
-            finish_error(tx, msg);
+            let msg =
+                format!("已启用本地抗 SNI 代理（网页可直连 GitHub）；Git 镜像未就绪（{git_err}）");
+            logger::warn(&msg);
+            emit_engine_snapshot(tx, cfg, true);
+            let _ = tx.send(ServiceEvent::OpFinished {
+                ok: true,
+                degraded: true,
+                message: msg,
+                toast: true,
+            });
         }
     }
 }

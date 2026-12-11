@@ -49,12 +49,26 @@ const GITHUB_CONTENT_IPS: &[&str] = &[
     "185.199.111.133",
 ];
 
+const GITHUB_ASSETS_IPS: &[&str] = &[
+    "185.199.108.154",
+    "185.199.109.154",
+    "185.199.110.154",
+    "185.199.111.154",
+];
+
+const GITHUB_PAGES_IPS: &[&str] = &[
+    "185.199.108.153",
+    "185.199.109.153",
+    "185.199.110.153",
+    "185.199.111.153",
+];
+
 pub const BUILTIN_FALLBACKS: &[(&str, &[&str])] = &[
     (
         "github.com",
         &[
-            "20.27.177.113",
             "20.205.243.166",
+            "20.27.177.113",
             "20.200.245.247",
             "20.207.73.82",
             "140.82.112.3",
@@ -90,28 +104,32 @@ pub const BUILTIN_FALLBACKS: &[(&str, &[&str])] = &[
     (
         "gist.github.com",
         &[
-            "20.27.177.113",
             "20.205.243.166",
+            "20.27.177.113",
             "140.82.112.9",
             "140.82.113.9",
             "140.82.114.9",
         ],
     ),
     (
-        "github.io",
-        &[
-            "185.199.108.153",
-            "185.199.109.153",
-            "185.199.110.153",
-            "185.199.111.153",
-        ],
+        "uploads.github.com",
+        &["140.82.112.10", "140.82.113.10", "140.82.114.10"],
     ),
     (
-        "githubstatus.com",
-        &["185.199.108.153", "185.199.109.153", "185.199.110.153"],
+        "alive.github.com",
+        &["140.82.112.25", "140.82.113.25", "140.82.114.25"],
     ),
+    (
+        "collector.github.com",
+        &["140.82.112.22", "140.82.113.22", "140.82.114.22"],
+    ),
+    ("github.githubassets.com", GITHUB_ASSETS_IPS),
+    ("assets-cdn.github.com", GITHUB_PAGES_IPS),
+    ("github.io", GITHUB_PAGES_IPS),
+    ("githubstatus.com", GITHUB_PAGES_IPS),
     ("raw.githubusercontent.com", GITHUB_CONTENT_IPS),
     ("objects.githubusercontent.com", GITHUB_CONTENT_IPS),
+    ("release-assets.githubusercontent.com", GITHUB_CONTENT_IPS),
     ("avatars.githubusercontent.com", GITHUB_CONTENT_IPS),
     ("user-images.githubusercontent.com", GITHUB_CONTENT_IPS),
     ("media.githubusercontent.com", GITHUB_CONTENT_IPS),
@@ -275,13 +293,10 @@ pub fn with_builtin_fallbacks(pairs: &[(String, String)]) -> Vec<(String, String
         .iter()
         .map(|(ip, d)| (ip.clone(), d.to_ascii_lowercase()))
         .collect();
-    let present: HashSet<String> = out.iter().map(|(_, d)| d.to_ascii_lowercase()).collect();
 
+    // 无论本地列表是否已有该域名，都将官方核心兜底 IP 补齐，避免缺失 githubassets / release-assets 等关键域
     for (domain, ips) in BUILTIN_FALLBACKS {
         let dom = (*domain).to_string();
-        if !present.is_empty() && !present.contains(&dom) {
-            continue;
-        }
         for ip in *ips {
             let key = ((*ip).to_string(), dom.clone());
             if seen.insert(key.clone()) {
@@ -290,6 +305,36 @@ pub fn with_builtin_fallbacks(pairs: &[(String, String)]) -> Vec<(String, String
         }
     }
     out
+}
+
+/// 返回指定 GitHub 域名（含泛子域）对应的内置官方兜底 IP 列表（用于本地代理零配置兜底）
+pub fn builtin_ips_for_domain(domain: &str) -> Vec<String> {
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    for (dom, ips) in BUILTIN_FALLBACKS {
+        if *dom == d {
+            return ips.iter().map(|s| (*s).to_string()).collect();
+        }
+    }
+    if d.ends_with(".githubusercontent.com") {
+        return GITHUB_CONTENT_IPS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+    }
+    if d.ends_with(".githubassets.com") {
+        return GITHUB_ASSETS_IPS.iter().map(|s| (*s).to_string()).collect();
+    }
+    if d.ends_with(".github.io") {
+        return GITHUB_PAGES_IPS.iter().map(|s| (*s).to_string()).collect();
+    }
+    if d.ends_with(".github.com") {
+        return BUILTIN_FALLBACKS
+            .iter()
+            .find(|(dom, _)| *dom == "github.com")
+            .map(|(_, ips)| ips.iter().map(|s| (*s).to_string()).collect())
+            .unwrap_or_default();
+    }
+    Vec::new()
 }
 
 /// 字节级查找子切片

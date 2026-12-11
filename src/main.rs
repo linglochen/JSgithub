@@ -255,6 +255,9 @@ fn sync_logs_if_changed(ui: &MainWindow, state: &Arc<Mutex<AppState>>, force: bo
     };
     if let Some(f) = filter {
         ui.set_log_text(SharedString::from(logger::filtered_text(f)));
+        if ui.get_log_auto_scroll() {
+            ui.set_log_scroll_req(ui.get_log_scroll_req().wrapping_add(1));
+        }
     }
 }
 
@@ -323,6 +326,8 @@ fn sync_settings_to_ui(ui: &MainWindow, cfg: &AppConfig) {
     });
     ui.set_cfg_proxy_custom_url(SharedString::from(&cfg.proxy_custom_url));
     ui.set_cfg_proxy_apply_pac(cfg.proxy_apply_pac);
+    ui.set_cfg_proxy_sni_fragment(cfg.proxy_sni_fragment);
+    ui.set_cfg_enable_dual_engine(cfg.enable_dual_engine);
     ui.set_cfg_proxy_timeout_str(SharedString::from(cfg.proxy_connect_timeout_ms.to_string()));
     ui.set_cfg_proxy_retries_str(SharedString::from(cfg.proxy_retry_count.to_string()));
     ui.set_cfg_proxy_log_limit_str(SharedString::from(cfg.proxy_log_limit.to_string()));
@@ -334,7 +339,7 @@ fn sync_settings_to_ui(ui: &MainWindow, cfg: &AppConfig) {
     ui.set_cfg_error(SharedString::from(""));
 }
 
-/// 把当前节点表的优选 IP 按域名分组成内置代理线路。
+/// 把当前节点表的优选 IP（合并内置官方高可用兜底，并剔除已明确失败节点）按域名分组成内置代理线路。
 fn build_proxy_route(state: &Arc<Mutex<AppState>>) -> local_proxy::RouteConfig {
     let (cfg, pairs, active, probes, speeds) = {
         let s = state.lock().unwrap();
@@ -347,10 +352,17 @@ fn build_proxy_route(state: &Arc<Mutex<AppState>>) -> local_proxy::RouteConfig {
         )
     };
 
+    let all_pairs = hosts::with_builtin_fallbacks(&pairs);
     let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
-    for (ip, domain) in pairs {
+    for (ip, domain) in all_pairs {
         if !gh_domains::is_github_host(&domain) {
             continue;
+        }
+        // 剔除在最近一次测速中明确失败的 IP（未测过或测速通过的保留）
+        if let Some(p) = probes.get(&ip) {
+            if p.latency_ms.is_none() {
+                continue;
+            }
         }
         grouped
             .entry(domain.to_ascii_lowercase())
@@ -379,7 +391,7 @@ fn build_proxy_route(state: &Arc<Mutex<AppState>>) -> local_proxy::RouteConfig {
                 .then(lat_a.cmp(&lat_b))
         });
         ips.dedup();
-        ips.truncate(8);
+        ips.truncate(10);
         if !ips.is_empty() {
             ip_map.insert(domain, ips);
         }
@@ -393,6 +405,8 @@ fn build_proxy_route(state: &Arc<Mutex<AppState>>) -> local_proxy::RouteConfig {
         ip_map,
         system_proxy: None,
         listen_port: 0,
+        sni_fragment: cfg.proxy_sni_fragment,
+        pac_fallback: wininet::read_pac_fallback_from_backup_or_system(),
     }
 }
 
@@ -482,9 +496,16 @@ fn apply_proxy_runtime(
         }
         let port = local_proxy::global_port().ok_or_else(|| "本地加速代理未运行".to_string())?;
         if cfg.proxy_apply_pac {
-            if let Err(e) = wininet::apply_pac(port) {
-                local_proxy::stop_global();
-                return Err(e);
+            match wininet::apply_pac(port) {
+                Ok((_url, fallback)) => {
+                    let mut updated_route = build_proxy_route(state);
+                    updated_route.pac_fallback = fallback;
+                    local_proxy::update_global_route(updated_route);
+                }
+                Err(e) => {
+                    local_proxy::stop_global();
+                    return Err(e);
+                }
             }
         } else if wininet::is_our_pac_active() || wininet::backup_exists() {
             // 用户关闭“自动应用 PAC”时，必须把之前写入的系统设置还原干净。
@@ -494,11 +515,16 @@ fn apply_proxy_runtime(
             let mut s = state.lock().unwrap();
             s.proxy_running = true;
             s.proxy_status_text = format!(
-                "运行中 · 127.0.0.1:{port} · {}",
+                "运行中 · 127.0.0.1:{port} · {} · {}",
                 if cfg.proxy_apply_pac {
-                    "GitHub-only PAC 已应用"
+                    "HTTP PAC 已应用"
                 } else {
-                    "PAC 未启用（请在浏览器/系统手动设置该代理）"
+                    "PAC 未启用"
+                },
+                if cfg.proxy_sni_fragment {
+                    "抗 SNI 分片"
+                } else {
+                    "直连透传"
                 }
             );
         }
@@ -708,7 +734,7 @@ fn dispatch_enable(
             state,
             "enable",
             true,
-            "修改系统 hosts 需要管理员权限，或可直接启用免提权 Git 镜像加速。",
+            "修改系统 hosts 需要管理员权限；也可免提权直接启用「本地抗 SNI 代理 + Git 镜像」加速网页与 Git。",
         )
     {
         return;
@@ -737,11 +763,23 @@ fn dispatch_disable_or_restore(
     cancel: &Arc<AtomicBool>,
     action: &str,
 ) {
-    if !request_uac_or_run(ui, state, action, false, "还原系统 hosts 需要管理员权限。")
+    // 若仅停用免提权的本地代理/Git 镜像且未写入 hosts，无需弹出 UAC 即可干净还原！
+    let need_hosts_admin = action != "disable" || hosts::count_accel_entries() > 0;
+    if need_hosts_admin
+        && !request_uac_or_run(ui, state, action, false, "还原系统 hosts 需要管理员权限。")
     {
         return;
     }
-    let Some(mut cfg) = try_begin_op(ui, state, cancel, "正在还原原始 hosts…") else {
+    let Some(mut cfg) = try_begin_op(
+        ui,
+        state,
+        cancel,
+        if need_hosts_admin {
+            "正在还原原始 hosts 与代理设置…"
+        } else {
+            "正在停用本地抗 SNI 代理并还原系统代理…"
+        },
+    ) else {
         return;
     };
     // 停用后不得在下次启动自动恢复本地代理或后台守护服务。
@@ -754,14 +792,54 @@ fn dispatch_disable_or_restore(
         s.proxy_running = false;
     }
     let _ = config::save_config(&cfg);
+    ui.set_cfg_proxy_enabled(false);
     let tx = tx.clone();
     std::thread::spawn(move || {
         // “停用加速”还原本程序做过的所有系统改动：
         // hosts、Git 镜像/代理/传输调优、GitHub-only PAC、系统代理与本地代理，
         // 由 run_disable_or_restore 统一执行；先停后台服务与实时链路守护。
         link_watch::stop();
-        let _ = win32::service::uninstall();
-        service::run_disable_or_restore(&tx, &cfg);
+        if need_hosts_admin {
+            let _ = win32::service::uninstall();
+            service::run_disable_or_restore(&tx, &cfg);
+        } else {
+            let mut notes = Vec::new();
+            if local_proxy::stop_global() {
+                notes.push("本地抗 SNI 代理已停止".to_string());
+            }
+            if let Ok(m) = wininet::restore() {
+                if !m.contains("无需还原") {
+                    notes.push(m);
+                }
+            }
+            if let Ok(m) = git_accel::disable(&cfg) {
+                if !m.contains("未启用") {
+                    notes.push(m);
+                }
+            }
+            let summary = if notes.is_empty() {
+                "加速已停用，系统代理与 Git 配置已恢复".to_string()
+            } else {
+                format!("加速已停用（{}）", notes.join("；"))
+            };
+            logger::info(&summary);
+            let _ = tx.send(ServiceEvent::EngineStatusRefresh {
+                hosts_enabled: false,
+                hosts_count: 0,
+                hosts_readonly: hosts::hosts_is_readonly(),
+                degraded_git_only: false,
+                git_mirror: git_accel::status(&cfg),
+                git_tuning_enabled: git_accel::git_tuning_is_enabled(),
+                proxy_info: proxy::detect_and_verify(),
+                git_proxy_enabled: proxy::git_proxy_is_enabled(),
+            });
+            let _ = tx.send(ServiceEvent::OpFinished {
+                ok: true,
+                degraded: false,
+                message: summary,
+                toast: true,
+            });
+        }
     });
 }
 
@@ -1581,15 +1659,19 @@ fn main() {
         let ui_w = ui.as_weak();
         ui.on_elevate_confirm_degrade(move || {
             let Some(ui) = ui_w.upgrade() else { return };
-            let Some(cfg) = try_begin_op(&ui, &state, &cancel, "正在启用免提权 Git 镜像…")
-            else {
+            let Some(cfg) = try_begin_op(
+                &ui,
+                &state,
+                &cancel,
+                "正在启用免提权本地抗 SNI 代理与 Git 镜像…",
+            ) else {
                 return;
             };
             ui.set_accel_running(true);
             ui.set_bolt_flash(true);
             let tx = tx.clone();
             std::thread::spawn(move || {
-                service::try_degraded_git_mirror(&tx, &cfg, "用户选择免提权模式");
+                service::try_degraded_git_mirror(&tx, &cfg, "用户选择免提权抗 SNI 模式");
             });
         });
     }
@@ -2345,6 +2427,8 @@ fn main() {
                 s.config.proxy_upstream = proxy_upstream.to_string();
                 s.config.proxy_custom_url = proxy_custom_url;
                 s.config.proxy_apply_pac = ui.get_cfg_proxy_apply_pac();
+                s.config.proxy_sni_fragment = ui.get_cfg_proxy_sni_fragment();
+                s.config.enable_dual_engine = ui.get_cfg_enable_dual_engine();
                 s.config.proxy_connect_timeout_ms = proxy_timeout;
                 s.config.proxy_retry_count = proxy_retries;
                 s.config.proxy_log_limit = proxy_log_limit;
@@ -3078,6 +3162,21 @@ fn main() {
                             }
                             sync_proxy_to_ui(&ui, &state);
                         }
+                        ServiceEvent::EnsureLocalProxy { reason } => {
+                            ui.set_cfg_proxy_enabled(true);
+                            match apply_proxy_runtime(&ui, &state, &tx, true) {
+                                Ok(()) => {
+                                    logger::info(format!(
+                                        "已自动联动本地抗 SNI 代理（{reason}）"
+                                    ));
+                                }
+                                Err(e) => {
+                                    ui.set_cfg_proxy_enabled(false);
+                                    logger::warn(format!("自动联动本地代理失败（{reason}）：{e}"));
+                                }
+                            }
+                            sync_engines_to_ui(&ui, &state);
+                        }
                         ServiceEvent::UpdateDownloadDone { result } => {
                             state.lock().unwrap().update_downloading = false;
                             match result {
@@ -3163,7 +3262,7 @@ fn main() {
             Duration::from_millis(240),
             move || {
                 if let Some(ui) = ui_w.upgrade() {
-                    if ui.get_accel_running() || ui.get_hosts_enabled() {
+                    if ui.get_accel_running() || ui.get_hosts_enabled() || ui.get_proxy_running() {
                         ui.set_bolt_flash(!ui.get_bolt_flash());
                     } else if ui.get_bolt_flash() {
                         ui.set_bolt_flash(false);

@@ -188,9 +188,27 @@
 - **影响面**：单文件更新脚本、中文/非 ASCII 路径用户、Release 资产命名与交付目录。
 - **回归验证**：在 `%TEMP%\测试更新路径` 下用中文目录模拟完整替换流程，确认旧文件备份、新文件覆盖、源文件清理与 `start` 启动均正常；`cargo fmt`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全部通过。另用 v1.0.0.1 旧 exe 在 `D:\JSgithubOldTest`（ASCII 路径）实测：更新前 1.0.0.1 / 13,118,464 B，点击“立即更新”后自动下载 `JSgithub.exe`（不是 setup），替换为 1.5.0.1 便携版 15,960,576 B，未进入安装流程；随后在 `D:\JSgithub` 用同样的旧 exe 复测通过，启动项与桌面快捷方式已指向新路径。本地构建 exe 15,949,824 B / SHA256 `D671AD8CE9E6C070C81F355BB7A20B8060D05B754AB296334E5EFA2A7A1CD890`，MSI 7,372,800 B / SHA256 `A702940F93CD6D77B93C22A844587AD64E86A939F850B04CA783FFBC632F6BDC`，setup 8,300,048 B / SHA256 `C1C6BA9908018EDAA27E62FCDF7FF1A13A980937CF5D8F4CE9D133192F746D73`。GitHub Actions 运行 `48276432065` 成功并发布 `v1.5.0.1`：exe 15,960,576 B / SHA256 `2A4A32AA3ED768C35ED5C36E05EE1A4BB248DAB2614FD891C91F363CC1B10D34`，MSI 7,368,704 B / SHA256 `6019A00837EEAF537D4385DF8127C9B9A36AD72BE0703BE2B12AACB79ED6F729`，setup 资产 `Setup-1.5.0.1.exe` 8,296,728 B / SHA256 `6F05ABB334D6AA544CB6B63D13649D21C5AC85C1C2411D98FA95879E25FA36CA`；`交付/` 已更新为该 Release 的官方资产与 `SHA256SUMS.txt`、交付说明。受当前会话非管理员限制，服务停启、UAC 与 MSI 安装/卸载仍需管理员环境复测。
 
+## [2026-12-11] 变更 16：v1.6.0.0 全网方案融合升级（免证书抗 SNI 分片 + 首包失败瞬切 + HTTP PAC + 双引擎一键加速 + 源池清洗）
+- **变更类型**：架构升级 / 可用性大幅增强 / 缺陷修复
+- **触发原因**：用户反馈加速后仍存在部分场景打不开 GitHub 的问题，要求结合全网同类开源项目与最新实测资源全面排查并提升可用性。实测与源码审计定位出 7 大根因：① WinINET PAC 用 `file://` 协议被现代 Windows/Chrome 禁用；② 本地代理裸 TCP 透传无抗 SNI 阻断与握手失败自动换 IP；③ 一键加速默认不开 HTTPS 验真且允许 TLS 失败回退写入“毒丸 IP”；④ 缺少 `github.githubassets.com`、`release-assets.githubusercontent.com` 等核心内置兜底且 `with_builtin_fallbacks` 会跳过未出现域名；⑤ `link_watch` 仅对 2 域做 TLS 探活且 1000ms 超时过紧；⑥ 在线源截断前 4 个跳过最快的 jsDelivr 源，且 `gh-proxy.net`（假 200）/ `gh.catmak.name`（403）已失效；⑦ 浏览器自带安全 DNS 绕过系统 hosts。
+- **改了什么**：
+  - `src/core/local_proxy.rs`：内置 `GET/HEAD /jsgithub_proxy.pac`（`Content-Type: application/x-ns-proxy-autoconfig`）HTTP PAC 服务端点；新增免证书 **TLS ClientHello SNI 中段 TCP 分片**抗 DPI 阻断；新增 **首包 ServerHello 缓冲瞬切重试**（缓存完整首包兼容后量子大 ClientHello，遇到 RST/EOF/超时自动熔断坏 IP 120s 并在浏览器无感知下无缝切下一节点）；自动合并内置兜底并补全 `.githubusercontent.com` / `.githubassets.com` 子域回退。
+  - `src/core/wininet.rs`：`apply_pac` 改写 `http://127.0.0.1:{port}/jsgithub_proxy.pac?v=<ts>` 并保留原系统静态代理作为非 GitHub 兜底；彻底淘汰 `file://` PAC。
+  - `src/core/config.rs`、`src/core/hosts.rs`、`src/core/network.rs`：清洗升级为 10 个今日实测真活 Hosts 源（全源并发聚合，取消前 4 截断）与 10 个 ZIP `PK` 魔数验真下载镜像；补全 `github.githubassets.com`、`release-assets.githubusercontent.com`、`uploads.github.com`、`collector.github.com`、`alive.github.com` 内置官方兜底与 TLS/DoH 列表；`with_builtin_fallbacks` 无条件补齐核心兜底；默认开启 `selection_probe_https`、`proxy_sni_fragment`、`enable_dual_engine`，关闭 `tls_failure_fallback`（拒绝写入毒丸 IP），收紧代理单次超时至 `3500ms` / 重试 `3` 次。
+  - `src/core/link_watch.rs`：8 个核心域全部启用 TLS 探活，TLS 探活超时不低于 `2500ms`，每域 TLS 备选尝试增至 `5` 次。
+  - `src/core/service.rs`、`src/main.rs`、`ui/window.slint`：实现「双引擎一键加速」（管理员联动 Hosts + 本地抗 SNI 代理；普通用户免提权直接一键启本地抗 SNI 代理 + HTTP PAC + Git 镜像，且停用免弹 UAC）；首页 Hero/能力卡与设置页接入「TLS 分片抗 SNI」「一键加速双引擎」滑动开关与状态联动；**诊断页「运行日志」同步补齐「自动滚动」开关与「一键到底」按钮**，与连接日志体验一致；同步更新版本号至 `1.6.0.0` 及 `README.md` / `docs/PRD.md` / `.github/workflows/release.yml`。
+- **影响面**：本地代理引擎、WinINET PAC 生效机制、一键加速主流程、链路守护、源池、诊断运行日志与设置/首页 UI。
+- **回归验证**：`cargo fmt`、`cargo clippy --offline --all-targets -- -D warnings` 0 告警；`cargo test --offline` **41/41 全部通过**（新增 SNI 切分偏移、HTTP PAC 端点、坏 IP 跳过并瞬切到存活节点端到端测试）；`cargo build --release --offline` 成功（16,032,256 B，SHA256 `5CF48EE09FDF6E1BED996B02D62D5031934AD09DB095A5DBB3A10388977ACA91`，PE `Subsystem=2`，`FileVersion/ProductVersion=1.6.0.0`，`CompanyName=岚乔`）。
+
 ---
 
 ## 二、坑点档案
+
+## 坑 4：Windows 10/11 + Chromium 已禁用 `file://` 协议 PAC，导致写入 `AutoConfigURL` 后浏览器不走本地代理
+- **症状**：开启本地加速代理并勾选“自动写入 GitHub-only PAC”后，注册表 `AutoConfigURL` 已写入 `file:///.../jsgithub_proxy.pac`，但 Chrome/Edge 仍直连原网络，连接日志无记录。
+- **根因**：出于安全策略，现代 Windows WinHTTP 自动代理服务与 Chromium 内核默认拒绝通过 `file://` 加载本地 PAC 脚本，只接受 `http://` / `https://` 且返回正确 MIME 类型。
+- **解法**：在本地代理监听端口 `127.0.0.1:{port}` 直接内置 `GET /jsgithub_proxy.pac` 端点（响应头 `Content-Type: application/x-ns-proxy-autoconfig; charset=utf-8` + `Cache-Control: no-store`），将 `AutoConfigURL` 设为 `http://127.0.0.1:{port}/jsgithub_proxy.pac?v=<timestamp>`。
+- **预防**：Windows 桌面工具凡写入 `AutoConfigURL` 一律使用本地 HTTP 端点，禁止写入 `file:///` 路径。
 
 ## 坑 3：托盘图标透明、exe 左上角显示未知程序图标
 - **症状**：exe 已通过 `winresource` 嵌入 `assets/lanqiao.ico`，文件属性有版本信息，但窗口左上角仍是空白/未知图标，系统托盘图标透明不可见。

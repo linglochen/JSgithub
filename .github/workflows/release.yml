@@ -53,28 +53,22 @@ jobs:
         with:
           name: JSgithub ${{ github.ref_name }}
           body: |
-            ## JSgithub v1.5.0.1
+            ## JSgithub v1.6.0.0
 
-            ### 新增
-            - **更新通道隔离**：便携版只下载 `JSgithub.exe` 单文件，安装版只下载 setup.exe / MSI；两种形态不会串用更新资产。
-            - **便携版更新确认**：单文件更新下载完成后询问“是否删除旧版本”。选“是”直接覆盖且不保留旧文件；选“否”备份为 `JSgithub.exe.old` 后替换。
-            - **守护服务联动更新**：开启 `GithubJS` 服务时，更新前自动停服并等待文件释放，替换成功后自动恢复服务。
-            - **启动实时实测**：启动后先实测五条核心链路，再更新 IP 列表并执行延迟与真实下载测速，概览与节点表实时出数据；从托盘重新打开界面同样自动刷新。
-            - **退出点星**：退出时提示前往 GitHub 点 Star，可直接打开项目页；支持“永久不再提示”并写入加密配置。
-            - **关于页项目地址**：关于页新增可点击的 GitHub 项目地址，版权信息移至“确定”按钮上方。
-
-            ### 修复与优化
-            - 修复 setup.exe 安装界面与任务栏图标黑块/空白：使用自定义 `HyperlinkTheme.xml` 指定 `IconFile`，`LogoFile` 由自定义主题正确渲染透明 PNG；MSI 保留 `Icon` 表与 `ARPPRODUCTICON`。
-            - 关于页项目地址改为独立点击区域，整段 URL 可点击并跳转系统浏览器。
-            - 安装版识别改为读取 HKLM `InstallDir` 并校验当前 exe 路径，避免安装版用户运行便携 exe 时被误判。
-            - 加速生效时（`accel_running || hosts_enabled`）概览页绿色人形闪电持续脉冲闪动。
-            - 更新下载按类型校验 PE / MSI 魔数与文件大小，直连失败自动轮询加速链路。
-            - v1.5.0.1 修复单文件更新在中文/非 ASCII 路径下的编码错误；v1.5.0.0 为 v1.4.0.0 的完整返工交付。
+            ### 核心可用性突破（彻底解决“加速后依然打不开 GitHub”）
+            - **免证书 TLS ClientHello SNI 分片 + 首包失败透明瞬切**：本地 GitHub 专属代理缓存浏览器首包 `ClientHello`，在明文 SNI 中段精准 TCP 分片绕过 DPI 关键字阻断，并等待上游首个 `ServerHello` 字节；若遇 RST/EOF/超时，在浏览器无感知下瞬间用同一 `ClientHello` 自动切换下一个优选节点，同时对坏 IP 熔断冷却 120 秒。
+            - **本地 HTTP PAC 服务替代 `file://` PAC**：内置 `GET /jsgithub_proxy.pac`（`Content-Type: application/x-ns-proxy-autoconfig`），WinINET 自动写入 `http://127.0.0.1:{port}/jsgithub_proxy.pac`，彻底解决现代 Windows 10/11 + Chrome/Edge 禁用 `file://` PAC 导致代理不生效的问题。
+            - **双引擎一键加速（免提权同样畅通网页）**：管理员模式一键加速联动启用「Hosts 优选 + 本地抗 SNI 代理」双引擎；普通用户权限无需提权即可一键启用「本地抗 SNI 代理 + HTTP PAC + Git 镜像」，直接畅通 GitHub 网页与 Git。
+            - **选优与链路守护去“毒丸化”**：一键加速默认开启 HTTPS 首字节验真并将每域 TLS 候选扩至 6 个，不再把明知 TLS 失败的死 IP 强行写入 hosts；实时链路守护全部 8 个核心域均启用 TLS 探活并放宽 TLS 超时至 2500ms 起。
+            - **全网实测资源池清洗与全并发聚合**：补全 `github.githubassets.com`、`release-assets.githubusercontent.com`、`uploads.github.com`、`collector.github.com`、`alive.github.com` 内置官方兜底；Hosts 在线源改为全源并发聚合（10 个实测真活源）；下载/Git 镜像集群清洗升级为 10 个 ZIP `PK` 验真活跃节点，淘汰失效源。
 
             ### 安装包
             - `JSgithub.exe`：单文件便携版，下载即用。
-            - `JSgithub-1.5.0.1.msi`：MSI 安装包，写入系统 hosts/服务需要管理员权限。
-            - `Setup-1.5.0.1.exe`：引导安装程序，自动安装 MSI。
+            - `JSgithub-1.6.0.0.msi`：MSI 安装包，写入系统 hosts/服务需要管理员权限。
+            - `Setup-1.6.0.0.exe`：引导安装程序，自动安装 MSI。
+
+            ### 交互改进
+            - **运行日志体验统一**：运行日志同步支持「自动滚动」开关与「一键到底」按钮，与连接日志操作一致。
 
             请优先使用 setup.exe 或 MSI 安装；升级前建议退出旧版本，安装程序会自动关闭正在运行的 JSgithub。
           files: |

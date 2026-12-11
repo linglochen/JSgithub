@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 const ACTIVE_WORKERS: usize = 16;
 const CANDIDATE_WORKERS: usize = 6;
 const MAX_CANDIDATES: usize = 12;
-const MAX_TLS_TRIES: usize = 3;
+const MAX_TLS_TRIES: usize = 5;
+const MIN_TLS_TIMEOUT_MS: u64 = 2_500;
 const NOTICE_COOLDOWN: Duration = Duration::from_secs(60);
 const FAILOVER_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 const SECONDARY_PER_CYCLE: usize = 8;
@@ -34,12 +35,13 @@ const CORE_WATCH_DOMAINS: &[&str] = &[
     "codeload.github.com",
     "raw.githubusercontent.com",
     "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
     "github.githubassets.com",
     "gist.github.com",
 ];
 
-/// 这两个域名额外做一次 TLS 握手，能识别“TCP 通但 SNI/TLS 被干扰”的假连通。
-const TLS_HEALTH_DOMAINS: &[&str] = &["github.com", "api.github.com"];
+/// 所有核心域名开启严格 TLS 时均做真实 TLS 握手，识别“TCP 通但 SNI/TLS 被干扰”的假连通。
+const TLS_HEALTH_DOMAINS: &[&str] = CORE_WATCH_DOMAINS;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -222,7 +224,8 @@ fn probe_active(
         return Vec::new();
     }
 
-    let timeout = Duration::from_millis(timeout_ms.clamp(100, 5_000));
+    let tcp_timeout = Duration::from_millis(timeout_ms.clamp(100, 5_000));
+    let tls_timeout = Duration::from_millis(timeout_ms.max(MIN_TLS_TIMEOUT_MS).clamp(100, 5_000));
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     let workers = ACTIVE_WORKERS.min(items.len());
@@ -240,9 +243,9 @@ fn probe_active(
                         .iter()
                         .any(|d| d.eq_ignore_ascii_case(domain))
                 {
-                    network::verify_tls_single(domain, ip, timeout, false).ok
+                    network::verify_tls_single(domain, ip, tls_timeout, false).ok
                 } else {
-                    network::tcp_connect_ip(ip, network::TEST_PORT, timeout)
+                    network::tcp_connect_ip(ip, network::TEST_PORT, tcp_timeout)
                         .latency_ms
                         .is_some()
                 };
@@ -329,6 +332,8 @@ fn pick_alternative(domain: &str, current_ip: &str, input: &WatchInput) -> Optio
     }
 
     let timeout = Duration::from_millis(input.timeout_ms.clamp(100, 5_000));
+    let tls_timeout =
+        Duration::from_millis(input.timeout_ms.max(MIN_TLS_TIMEOUT_MS).clamp(100, 5_000));
     let probed = probe_candidates(&candidates, timeout);
     if probed.is_empty() {
         return None;
@@ -348,7 +353,7 @@ fn pick_alternative(domain: &str, current_ip: &str, input: &WatchInput) -> Optio
             break;
         }
 
-        let tls = network::verify_tls_single(domain, &ip, timeout, false);
+        let tls = network::verify_tls_single(domain, &ip, tls_timeout, false);
         if tls.ok {
             return Some((ip, tls.https_ms.unwrap_or(ms)));
         }

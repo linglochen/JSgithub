@@ -681,6 +681,11 @@ export component MainWindow inherits Window {
     in property <string> log-text: "";
     in-out property <int> log-filter: 1;       // 0=DEBUG 1=INFO 2=ERROR
     in-out property <bool> log-debug-on: false;
+    in-out property <bool> log-auto-scroll: true;
+    in-out property <int> log-scroll-req: 0;
+    in-out property <length> log-scroll-y: 0px;
+    in-out property <length> log-content-h: 0px;
+    in-out property <length> log-visible-h: 0px;
 
     // --- v1.3 GitHub 本地加速代理与连接日志 ---
     in property <[ProxyLogRow]> proxy-log-rows: [];
@@ -767,8 +772,10 @@ export component MainWindow inherits Window {
     in-out property <int> cfg-proxy-upstream: 0;   // 0=内置 1=系统 2=自定义
     in-out property <string> cfg-proxy-custom-url: "";
     in-out property <bool> cfg-proxy-apply-pac: true;
-    in-out property <string> cfg-proxy-timeout-str: "8000";
-    in-out property <string> cfg-proxy-retries-str: "2";
+    in-out property <bool> cfg-proxy-sni-fragment: true;
+    in-out property <bool> cfg-enable-dual-engine: true;
+    in-out property <string> cfg-proxy-timeout-str: "3500";
+    in-out property <string> cfg-proxy-retries-str: "3";
     in-out property <string> cfg-proxy-log-limit-str: "500";
     in-out property <string> cfg-api-connect-timeout-str: "6";
     in-out property <string> cfg-api-read-timeout-str: "10";
@@ -863,6 +870,13 @@ export component MainWindow inherits Window {
     changed proxy-scroll-req => {
         if root.proxy-auto-scroll && root.proxy-log-view == 1 {
             root.proxy-list-y = 0px - max(0px, root.proxy-content-h - root.proxy-visible-h);
+        }
+    }
+
+    // 运行日志自动滚动：日志追加后把 Flickable 拉到底部（仍可手动向上翻阅）
+    changed log-scroll-req => {
+        if root.log-auto-scroll && root.proxy-log-view == 0 {
+            root.log-scroll-y = 0px - max(0px, root.log-content-h - root.log-visible-h);
         }
     }
 
@@ -1079,12 +1093,12 @@ export component MainWindow inherits Window {
                                     Rectangle {
                                         width: 56px; height: 56px; border-radius: 28px;
                                         background: root.accel-running ? Theme.accent
-                                                  : root.hosts-enabled ? Theme.ok-soft
+                                                  : (root.hosts-enabled || root.proxy-running) ? Theme.ok-soft
                                                   : root.git-mirror-on ? Theme.accent-soft
                                                   : Theme.panel;
                                         border-width: 2px;
                                         border-color: root.accel-running ? (root.bolt-flash ? #FFE866 : Theme.accent)
-                                                    : root.hosts-enabled ? (root.bolt-flash ? Theme.ok : Theme.ok-soft)
+                                                    : (root.hosts-enabled || root.proxy-running) ? (root.bolt-flash ? Theme.ok : Theme.ok-soft)
                                                     : root.git-mirror-on ? Theme.accent
                                                     : Theme.stroke;
                                         animate border-color { duration: 170ms; easing: ease-in-out; }
@@ -1094,10 +1108,10 @@ export component MainWindow inherits Window {
                                             y: (parent.height - self.height) / 2;
                                             icon-size: 28px;
                                             icon-color: root.accel-running ? (root.bolt-flash ? #FFE866 : #FFFFFF)
-                                                      : root.hosts-enabled ? (root.bolt-flash ? #7EE787 : Theme.ok)
+                                                      : (root.hosts-enabled || root.proxy-running) ? (root.bolt-flash ? #7EE787 : Theme.ok)
                                                       : root.git-mirror-on ? Theme.accent
                                                       : Theme.dim;
-                                            icon-opacity: (root.accel-running || root.hosts-enabled) ? (root.bolt-flash ? 1.0 : 0.28) : 1.0;
+                                            icon-opacity: (root.accel-running || root.hosts-enabled || root.proxy-running) ? (root.bolt-flash ? 1.0 : 0.28) : 1.0;
                                         }
                                     }
 
@@ -1109,7 +1123,9 @@ export component MainWindow inherits Window {
                                             spacing: 10px; alignment: start;
                                             Text {
                                                 text: root.accel-running ? "正在加速"
-                                                    : root.hosts-enabled ? "加速已生效"
+                                                    : (root.hosts-enabled && root.proxy-running) ? "双引擎加速中"
+                                                    : root.hosts-enabled ? "Hosts 加速中"
+                                                    : root.proxy-running ? "抗 SNI 代理加速中"
                                                     : root.git-mirror-on ? "镜像加速中"
                                                     : "未启用加速";
                                                 font-size: 19px; font-weight: 800; color: Theme.text;
@@ -1118,12 +1134,14 @@ export component MainWindow inherits Window {
                                             StatusPill { text: root.hosts-badge-text; tone: root.hosts-badge-tone; }
                                         }
 
-                                        if root.accel-running || root.hosts-enabled || root.hosts-readonly : Text {
+                                        if root.accel-running || root.hosts-enabled || root.proxy-running || root.hosts-readonly : Text {
                                             text: root.accel-running ? root.progress-text
+                                                : (root.hosts-enabled && root.proxy-running) ? (root.hosts-count + " 个域名生效 · 本地抗 SNI 代理 + HTTP PAC")
                                                 : root.hosts-enabled ? (root.hosts-count + " 个域名生效")
+                                                : root.proxy-running ? root.proxy-status
                                                 : "hosts 只读（启用时自动修复）";
                                             font-size: 12.5px;
-                                            color: root.hosts-readonly && !root.hosts-enabled ? Theme.warn : Theme.dim;
+                                            color: root.hosts-readonly && !root.hosts-enabled && !root.proxy-running ? Theme.warn : Theme.dim;
                                             overflow: elide;
                                         }
                                     }
@@ -1169,7 +1187,7 @@ export component MainWindow inherits Window {
                                         LqButton { width: 100%; btn-height: 40px; text: "取消"; danger: true; clicked => { root.cancel-clicked(); } }
                                     }
 
-                                    if !root.busy && root.hosts-enabled : Rectangle {
+                                    if !root.busy && (root.hosts-enabled || root.proxy-running) : Rectangle {
                                         y: 8px; height: 40px; width: 92px;
                                         LqButton { width: 100%; btn-height: 40px; text: "停用加速"; clicked => { root.disable-clicked(); } }
                                     }
@@ -1264,23 +1282,33 @@ export component MainWindow inherits Window {
 
                         Rectangle {
                             horizontal-stretch: 1; height: 158px;
-                            background: Theme.card; border-width: 1px; border-color: Theme.stroke; border-radius: 10px;
+                            background: Theme.card; border-width: 1px;
+                            border-color: root.proxy-running ? Theme.ok : Theme.stroke; border-radius: 10px;
                             VerticalLayout {
                                 padding: 16px; spacing: 8px;
                                 HorizontalLayout {
                                     alignment: space-between;
-                                    Text { text: "代理与节点"; font-size: 14px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                                    StatusPill { text: root.git-proxy-on ? "代理开" : "就绪"; tone: root.git-proxy-on ? 2 : 0; }
+                                    Text { text: "抗 SNI 代理"; font-size: 14px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                                    StatusPill {
+                                        text: root.proxy-running ? "运行中" : (root.git-proxy-on ? "Git 代理" : "未开启");
+                                        tone: root.proxy-running ? 1 : (root.git-proxy-on ? 2 : 0);
+                                    }
                                 }
                                 Text {
-                                    text: root.proxy-text;
-                                    font-size: 13px; font-weight: 600; color: Theme.dim;
+                                    text: root.proxy-running ? root.proxy-status : root.proxy-text;
+                                    font-size: 12.5px; font-weight: 600;
+                                    color: root.proxy-running ? Theme.ok : Theme.dim;
                                     overflow: elide;
                                 }
                                 Rectangle { vertical-stretch: 1; }
                                 HorizontalLayout {
                                     spacing: 8px;
-                                    LqButton { horizontal-stretch: 1; text: "节点测速"; btn-height: 30px; enabled: !root.busy; clicked => { root.download-mirrors-test-clicked(); } }
+                                    LqButton {
+                                        horizontal-stretch: 1; btn-height: 30px;
+                                        text: root.proxy-running ? "停用代理" : "开启代理";
+                                        active: root.proxy-running; enabled: !root.busy;
+                                        clicked => { root.proxy-toggle-clicked(!root.proxy-running); }
+                                    }
                                     LqButton { horizontal-stretch: 1; text: "Git 代理"; active: root.git-proxy-on; btn-height: 30px; enabled: !root.busy; clicked => { root.git-proxy-toggle-clicked(); } }
                                 }
                             }
@@ -1822,10 +1850,29 @@ export component MainWindow inherits Window {
                                 }
 
                                 if root.proxy-log-view == 0 : HorizontalLayout {
-                                    spacing: 8px; alignment: end;
-                                    LqButton { text: "刷新"; btn-height: 28px; min-w: 54px; clicked => { root.log-refresh-clicked(); } }
-                                    LqButton { text: "复制"; btn-height: 28px; min-w: 54px; clicked => { root.log-copy-clicked(); } }
-                                    LqButton { text: "打开文件"; btn-height: 28px; min-w: 76px; clicked => { root.log-open-file-clicked(); } }
+                                    spacing: 6px; alignment: end;
+                                    Text { text: "自动滚动"; font-size: 11.5px; color: root.log-auto-scroll ? Theme.accent : Theme.dim; vertical-alignment: center; }
+                                    Rectangle {
+                                        width: 40px; height: 32px;
+                                        LqSwitch {
+                                            y: 5px;
+                                            checked <=> root.log-auto-scroll;
+                                            toggled(v) => {
+                                                if v {
+                                                    root.log-scroll-y = 0px - max(0px, root.log-content-h - root.log-visible-h);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    LqButton {
+                                        text: "一键到底"; btn-height: 28px; min-w: 72px;
+                                        clicked => {
+                                            root.log-scroll-y = 0px - max(0px, root.log-content-h - root.log-visible-h);
+                                        }
+                                    }
+                                    LqButton { text: "刷新"; btn-height: 28px; min-w: 50px; clicked => { root.log-refresh-clicked(); } }
+                                    LqButton { text: "复制"; btn-height: 28px; min-w: 50px; clicked => { root.log-copy-clicked(); } }
+                                    LqButton { text: "打开文件"; btn-height: 28px; min-w: 70px; clicked => { root.log-open-file-clicked(); } }
                                 }
 
                                 if root.proxy-log-view == 1 : HorizontalLayout {
@@ -1865,6 +1912,19 @@ export component MainWindow inherits Window {
                                     width: 100%; height: 100%;
                                     content-width: self.width;
                                     content-height: max(self.height, log-ti.preferred-height + 20px);
+                                    content-y <=> root.log-scroll-y;
+                                    changed height => {
+                                        root.log-visible-h = self.height;
+                                        if root.log-auto-scroll && root.proxy-log-view == 0 {
+                                            root.log-scroll-y = 0px - max(0px, self.content-height - self.height);
+                                        }
+                                    }
+                                    changed content-height => {
+                                        root.log-content-h = self.content-height;
+                                        if root.log-auto-scroll && root.proxy-log-view == 0 {
+                                            root.log-scroll-y = 0px - max(0px, self.content-height - self.height);
+                                        }
+                                    }
 
                                     log-ti := TextInput {
                                         x: 12px; y: 10px;
@@ -2175,7 +2235,15 @@ export component MainWindow inherits Window {
                                         LqTextField { width: 56px; placeholder: "2"; text <=> root.cfg-proxy-retries-str; }
                                     }
                                     SettingToggleRow {
-                                        title: "自动写入 GitHub-only PAC（退出/停用时还原系统代理）";
+                                        title: "TLS 分片抗 SNI 阻断与握手失败瞬切重试（免证书）";
+                                        checked <=> root.cfg-proxy-sni-fragment;
+                                    }
+                                    SettingToggleRow {
+                                        title: "一键加速联动开启本地抗 SNI 代理（双引擎）";
+                                        checked <=> root.cfg-enable-dual-engine;
+                                    }
+                                    SettingToggleRow {
+                                        title: "自动写入 GitHub-only HTTP PAC（退出/停用时还原系统代理）";
                                         checked <=> root.cfg-proxy-apply-pac;
                                     }
                                     Text {
@@ -2612,7 +2680,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px; alignment: center;
                     LqButton { text: "提权完整加速"; primary: true; min-w: 124px; clicked => { root.elevate-visible = false; root.elevate-confirm-uac(); } }
-                    if root.elevate-allow-degrade : LqButton { text: "免提权 Git 镜像"; min-w: 124px; clicked => { root.elevate-visible = false; root.elevate-confirm-degrade(); } }
+                    if root.elevate-allow-degrade : LqButton { text: "免提权抗 SNI 加速"; min-w: 138px; clicked => { root.elevate-visible = false; root.elevate-confirm-degrade(); } }
                     LqButton { text: "取消"; min-w: 64px; clicked => { root.elevate-visible = false; } }
                 }
             }
