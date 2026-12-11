@@ -198,7 +198,7 @@
   - `src/core/link_watch.rs`：8 个核心域全部启用 TLS 探活，TLS 探活超时不低于 `2500ms`，每域 TLS 备选尝试增至 `5` 次。
   - `src/core/service.rs`、`src/main.rs`、`ui/window.slint`：实现「双引擎一键加速」（管理员联动 Hosts + 本地抗 SNI 代理；普通用户免提权直接一键启本地抗 SNI 代理 + HTTP PAC + Git 镜像，且停用免弹 UAC）；首页 Hero/能力卡与设置页接入「TLS 分片抗 SNI」「一键加速双引擎」滑动开关与状态联动；**诊断页「运行日志」同步补齐「自动滚动」开关与「一键到底」按钮**，与连接日志体验一致；同步更新版本号至 `1.6.0.0` 及 `README.md` / `docs/PRD.md` / `.github/workflows/release.yml`。
 - **影响面**：本地代理引擎、WinINET PAC 生效机制、一键加速主流程、链路守护、源池、诊断运行日志与设置/首页 UI。
-- **回归验证**：`cargo fmt`、`cargo clippy --offline --all-targets -- -D warnings` 0 告警；`cargo test --offline` **41/41 全部通过**（新增 SNI 切分偏移、HTTP PAC 端点、坏 IP 跳过并瞬切到存活节点端到端测试）；`cargo build --release --offline` 成功（16,032,256 B，SHA256 `5CF48EE09FDF6E1BED996B02D62D5031934AD09DB095A5DBB3A10388977ACA91`，PE `Subsystem=2`，`FileVersion/ProductVersion=1.6.0.0`，`CompanyName=岚乔`）。
+- **回归验证**：`cargo fmt`、`cargo clippy --offline --all-targets -- -D warnings` 0 告警；`cargo test --offline` **41/41 全部通过**（新增 SNI 切分偏移、HTTP PAC 端点、坏 IP 跳过并瞬切到存活节点端到端测试）；`cargo build --release --offline` 成功（16,032,256 B，SHA256 `5CF48EE09FDF6E1BED996B02D62D5031934AD09DB095A5DBB3A10388977ACA91`，PE `Subsystem=2`，`FileVersion/ProductVersion=1.6.0.0`，`CompanyName=岚乔`）。GitHub Actions 运行 `48765313818` 成功并发布 `v1.6.0.0`：exe `16,047,616` B / SHA256 `FC85C2EF45589D6834F69C5F079602406599D1665B8B9ECD11583975DB0824C4`，MSI `7,389,184` B / SHA256 `E2E7719C7C278320BCEA814C9C7B0AA9D942EA5BDC9A6DF357AD51BE17B96416`，setup `Setup-1.6.0.0.exe` `8,318,030` B / SHA256 `97FF5E6DDACD6192799852FF2261E3CB4005991304220FE017970168696FE62F`；`交付/` 已同步下载校验为该 Release 的官方三件套与 `SHA256SUMS.txt`、`交付说明.txt`。
 
 ---
 
